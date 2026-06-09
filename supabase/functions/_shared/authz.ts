@@ -168,3 +168,90 @@ export async function userHasCompanyAccess(
 
   return false
 }
+
+/**
+ * Company-scope gate for standalone edge functions (mirrors ops-router's
+ * enforceCompanyScope). Honors `mode`:
+ *  - "off": no-op.
+ *  - "log": compute; on would-be denial console.warn but ALLOW (no behavior change).
+ *  - "on" : throw a 403 "Forbidden" on denial.
+ * The caller resolves `companyId` from its own request shape.
+ */
+export async function enforceCompanyAccess(
+  supabase: SupabaseClient,
+  uid: string,
+  companyId: string | null | undefined,
+  mode: AuthzMode,
+  ctx: string,
+): Promise<void> {
+  if (mode === "off") return
+  if (!companyId) {
+    console.warn(`authz: unscoped request (no companyId) uid=${uid} ${ctx}`)
+    return
+  }
+  let allowed = false
+  try {
+    allowed = await userHasCompanyAccess(supabase, uid, companyId)
+  } catch (e) {
+    if (mode === "on") throw e
+    console.warn(
+      `authz: check error (allowing in log mode) uid=${uid} companyId=${companyId} ${ctx}: ${e instanceof Error ? e.message : String(e)}`,
+    )
+    return
+  }
+  if (allowed) return
+  if (mode === "on") {
+    console.warn(`authz DENY uid=${uid} companyId=${companyId} ${ctx}`)
+    const err = new Error("Forbidden") as Error & { status?: number }
+    err.status = 403
+    throw err
+  }
+  console.warn(`authz WOULD-DENY uid=${uid} companyId=${companyId} ${ctx}`)
+}
+
+/** True if `uid` is a platform super-admin or active integration staff. */
+export async function userIsPlatformAdmin(
+  supabase: SupabaseClient,
+  uid: string,
+): Promise<boolean> {
+  if (!uid) return false
+  const { data, error } = await supabase
+    .from("integration_staff_users")
+    .select("is_super_admin,staff_active")
+    .eq("user_uid", uid)
+    .maybeSingle()
+  if (error && !isMissingTableError(error)) throw error
+  return Boolean(
+    data &&
+      ((data as Record<string, unknown>).is_super_admin ||
+        (data as Record<string, unknown>).staff_active),
+  )
+}
+
+/** Platform-admin gate (for admin/cron-style operations). Honors `mode`. */
+export async function enforcePlatformAdmin(
+  supabase: SupabaseClient,
+  uid: string,
+  mode: AuthzMode,
+  ctx: string,
+): Promise<void> {
+  if (mode === "off") return
+  let ok = false
+  try {
+    ok = await userIsPlatformAdmin(supabase, uid)
+  } catch (e) {
+    if (mode === "on") throw e
+    console.warn(
+      `authz: admin-check error (allowing in log mode) uid=${uid} ${ctx}: ${e instanceof Error ? e.message : String(e)}`,
+    )
+    return
+  }
+  if (ok) return
+  if (mode === "on") {
+    console.warn(`authz DENY (not platform admin) uid=${uid} ${ctx}`)
+    const err = new Error("Forbidden") as Error & { status?: number }
+    err.status = 403
+    throw err
+  }
+  console.warn(`authz WOULD-DENY (not platform admin) uid=${uid} ${ctx}`)
+}

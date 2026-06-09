@@ -1,6 +1,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2"
 import { getFirebaseBearerToken, verifyFirebaseIdToken } from "../_shared/firebaseAuth.ts"
-import { SERVER_KEYS, requireEnv } from "../_shared/serverKeys.ts"
+import { SERVER_KEYS, requireEnv, getEnv } from "../_shared/serverKeys.ts"
+import { readAuthzMode, enforceCompanyAccess } from "../_shared/authz.ts"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -88,7 +89,7 @@ Deno.serve(async (req) => {
   try {
     const token = getFirebaseBearerToken(req)
     if (!token) return json({ ok: false, error: "Missing bearer token" }, 401)
-    await verifyFirebaseIdToken(token, { projectId: SERVER_KEYS.firebase.projectId })
+    const user = await verifyFirebaseIdToken(token, { projectId: SERVER_KEYS.firebase.projectId })
 
     const raw = await req.json().catch(() => ({}))
     const data = (raw && typeof raw === "object" && "data" in raw) ? (raw as any).data : raw
@@ -105,6 +106,7 @@ Deno.serve(async (req) => {
       return json({ ok: false, error: "recipientEmail, subject, and body are required" }, 400)
     }
     if (!companyId) return json({ ok: false, error: "companyId is required" }, 400)
+    await enforceCompanyAccess(supabaseAdmin, user.uid, companyId, readAuthzMode(getEnv), "gmail-send")
 
     // Shared bookings mailbox token (no user_id in id)
     const tokenId = `${companyId}_${siteId}_${subsiteId}_gmail`
@@ -176,7 +178,8 @@ Deno.serve(async (req) => {
     })
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
-    return json({ ok: false, error: msg }, 500)
+    const status = (e as { status?: number })?.status === 403 || msg === "Forbidden" ? 403 : 500
+    return json({ ok: false, error: msg }, status)
   }
 })
 

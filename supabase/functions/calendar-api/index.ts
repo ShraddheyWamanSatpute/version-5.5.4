@@ -1,6 +1,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2"
 import { getFirebaseBearerToken, verifyFirebaseIdToken } from "../_shared/firebaseAuth.ts"
-import { SERVER_KEYS, requireEnv } from "../_shared/serverKeys.ts"
+import { SERVER_KEYS, requireEnv, getEnv } from "../_shared/serverKeys.ts"
+import { readAuthzMode, enforceCompanyAccess, enforcePlatformAdmin } from "../_shared/authz.ts"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -109,7 +110,7 @@ Deno.serve(async (req) => {
   try {
     const token = getFirebaseBearerToken(req)
     if (!token) return json({ ok: false, error: "Missing bearer token" }, 401)
-    await verifyFirebaseIdToken(token, { projectId: SERVER_KEYS.firebase.projectId })
+    const user = await verifyFirebaseIdToken(token, { projectId: SERVER_KEYS.firebase.projectId })
 
     const raw = await req.json().catch(() => ({}))
     const data = raw && typeof raw === "object" && "data" in raw ? (raw as any).data : raw
@@ -121,6 +122,15 @@ Deno.serve(async (req) => {
     const siteId = String((data as any)?.site_id || (data as any)?.siteId || "default").trim() || "default"
     const subsiteId = String((data as any)?.subsite_id || (data as any)?.subsiteId || "default").trim() || "default"
     const tokenId = `${companyId}_${siteId}_${subsiteId}_google_calendar`
+
+    // `companyId` defaults to the platform-level "admin" calendar; otherwise it
+    // is a real company and the caller must belong to it.
+    const authzMode = readAuthzMode(getEnv)
+    if (companyId === "admin") {
+      await enforcePlatformAdmin(supabaseAdmin, user.uid, authzMode, "calendar-api admin")
+    } else {
+      await enforceCompanyAccess(supabaseAdmin, user.uid, companyId, authzMode, `calendar-api ${action}`)
+    }
 
     const { accessToken } = await getGoogleCalendarAccessToken(tokenId)
 
@@ -179,7 +189,12 @@ Deno.serve(async (req) => {
 
     return json({ success: false, error: "Unknown action" }, 400)
   } catch (e) {
-    return json({ success: false, error: e instanceof Error ? e.message : String(e) }, 500)
+    const status =
+      (e as { status?: number })?.status === 403 ||
+      (e instanceof Error && e.message === "Forbidden")
+        ? 403
+        : 500
+    return json({ success: false, error: e instanceof Error ? e.message : String(e) }, status)
   }
 })
 

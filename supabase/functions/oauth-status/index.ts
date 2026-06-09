@@ -1,6 +1,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2"
 import { getFirebaseBearerToken, verifyFirebaseIdToken } from "../_shared/firebaseAuth.ts"
-import { SERVER_KEYS } from "../_shared/serverKeys.ts"
+import { SERVER_KEYS, getEnv } from "../_shared/serverKeys.ts"
+import { readAuthzMode, enforceCompanyAccess } from "../_shared/authz.ts"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -26,11 +27,14 @@ Deno.serve(async (req) => {
   try {
     const token = getFirebaseBearerToken(req)
     if (!token) return json({ ok: false, error: "Missing bearer token" }, 401)
-    await verifyFirebaseIdToken(token, { projectId: SERVER_KEYS.firebase.projectId })
+    const user = await verifyFirebaseIdToken(token, { projectId: SERVER_KEYS.firebase.projectId })
+    const authzMode = readAuthzMode(getEnv)
 
     const url = new URL(req.url)
     const tokenDocId = url.searchParams.get("tokenDocId")
     if (tokenDocId) {
+      // token doc ids are `${companyId}_...`; authorize against that company.
+      await enforceCompanyAccess(supabaseAdmin, user.uid, tokenDocId.split("_")[0] || null, authzMode, "oauth-status token")
       const { data, error } = await supabaseAdmin
         .from("oauth_tokens")
         .select("id,email,access_token,expires_at,connected_at")
@@ -58,6 +62,7 @@ Deno.serve(async (req) => {
         outlook: { connected: false, email: null, connectedAt: null },
       })
     }
+    await enforceCompanyAccess(supabaseAdmin, user.uid, companyId, authzMode, "oauth-status status")
 
     const gmailId = userId
       ? `${companyId}_${siteId}_${subsiteId}_${userId}_gmail`
@@ -79,7 +84,12 @@ Deno.serve(async (req) => {
       outlook: { connected: outlookValid, email: outlook.data?.email || null, connectedAt: outlook.data?.connected_at || null },
     })
   } catch (e) {
-    return json({ ok: false, error: e instanceof Error ? e.message : String(e) }, 500)
+    const status =
+      (e as { status?: number })?.status === 403 ||
+      (e instanceof Error && e.message === "Forbidden")
+        ? 403
+        : 500
+    return json({ ok: false, error: e instanceof Error ? e.message : String(e) }, status)
   }
 })
 
