@@ -3,7 +3,12 @@ import {
   getFirebaseBearerToken,
   verifyFirebaseIdToken,
 } from "../_shared/firebaseAuth.ts";
-import { SERVER_KEYS } from "../_shared/serverKeys.ts";
+import { SERVER_KEYS, getEnv } from "../_shared/serverKeys.ts";
+import {
+  readAuthzMode,
+  firstCompanyId,
+  isSelfUserScoped,
+} from "../_shared/authz.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -1591,6 +1596,94 @@ const isMissingTableError = (error: any): boolean => {
   );
 };
 
+// ===== Fix A: company-scope authorization (staged rollout) =====
+// Authentication proves identity (uid); it does NOT prove the caller may act
+// within a company. These routes use the service-role client (RLS bypassed), so
+// company-scope must be enforced here. Rollout is staged via OPS_AUTHZ_ENFORCE
+// (default "log": compute + log would-be denials but ALLOW — zero behavior change).
+const AUTHZ_MODE = readAuthzMode(getEnv);
+
+/** Tables whose rows are per-user (keyed by the user's uid), not per-company. */
+const USER_SCOPED_TABLES = new Set([
+  "user_profiles",
+  "personal_settings",
+  "preferences",
+]);
+
+/** Best-effort resolution of the company a request targets, from the usual sources. */
+function resolveScopeCompanyId(args: {
+  url: URL;
+  basePath?: string | null;
+  scope?: Record<string, unknown> | null;
+  body?: Record<string, unknown> | null;
+  id?: string | null;
+  moduleName?: string;
+  resource?: string;
+}): string | null {
+  // company/companies/:id — the id IS the companyId.
+  if (args.moduleName === "company" && args.resource === "companies" && args.id) {
+    try {
+      return decodeURIComponent(args.id);
+    } catch {
+      return args.id;
+    }
+  }
+  const scopeCid =
+    args.scope && typeof args.scope === "object"
+      ? (args.scope as Record<string, unknown>).company_id
+      : undefined;
+  const bodyObj =
+    args.body && typeof args.body === "object"
+      ? (args.body as Record<string, unknown>)
+      : {};
+  const bodyCid = bodyObj.companyId ?? bodyObj.companyID ?? bodyObj.company_id;
+  const basePathCid = args.basePath
+    ? parseLegacyPath(args.basePath).companyId
+    : undefined;
+  return firstCompanyId(
+    args.url.searchParams.get("companyId"),
+    scopeCid,
+    basePathCid,
+    bodyCid,
+  );
+}
+
+/**
+ * Company-scope gate. Honors AUTHZ_MODE:
+ *  - "off": no-op.
+ *  - "log": compute; on would-be denial console.warn but ALLOW (no behavior change).
+ *  - "on" : throw "Forbidden" on denial.
+ * Self-scoped per-user reads must be exempted by the caller (see isSelfUserScoped).
+ */
+async function enforceCompanyScope(
+  uid: string,
+  companyId: string | null,
+  ctx: { method: string; moduleName?: string; resource?: string; tableName?: string },
+): Promise<void> {
+  if (AUTHZ_MODE === "off") return;
+  const tag = `${ctx.method} ${ctx.moduleName ?? ""}/${ctx.resource ?? ""}${ctx.tableName ? ` table=${ctx.tableName}` : ""}`;
+  if (!companyId) {
+    console.warn(`ops-router authz: unscoped request (no companyId) uid=${uid} ${tag}`);
+    return;
+  }
+  let allowed = false;
+  try {
+    allowed = await hasCompanyAccess(uid, companyId);
+  } catch (e) {
+    if (AUTHZ_MODE === "on") throw e;
+    console.warn(
+      `ops-router authz: check error (allowing in log mode) uid=${uid} companyId=${companyId} ${tag}: ${formatThrownError(e)}`,
+    );
+    return;
+  }
+  if (allowed) return;
+  if (AUTHZ_MODE === "on") {
+    console.warn(`ops-router authz DENY uid=${uid} companyId=${companyId} ${tag}`);
+    throw new Error("Forbidden");
+  }
+  console.warn(`ops-router authz WOULD-DENY uid=${uid} companyId=${companyId} ${tag}`);
+}
+
 type NotificationScope = {
   companyId: string;
   siteId: string | null;
@@ -2062,6 +2155,12 @@ Deno.serve(async (req) => {
       const parsed = parseLegacyPath(basePath);
       if (!parsed.companyId)
         return json({ ok: false, error: "Missing company scope" }, 400);
+      await enforceCompanyScope(verifiedUser.uid, parsed.companyId || null, {
+        method,
+        moduleName: "rota",
+        resource: "settings",
+        tableName: "rota_solver_settings",
+      });
       const rowId = `${basePath}::rota`;
 
       if (method === "GET") {
@@ -2314,6 +2413,11 @@ Deno.serve(async (req) => {
         const rawPath = url.searchParams.get("path");
         const kvId = rawPath ? decodeURIComponent(rawPath) : null;
         if (kvId) {
+          await enforceCompanyScope(
+            verifiedUser.uid,
+            parseLegacyPath(kvId).companyId || null,
+            { method, moduleName, resource, tableName },
+          );
           const { data, error } = await supabaseAdmin
             .from(tableName)
             .select("*")
@@ -2327,6 +2431,32 @@ Deno.serve(async (req) => {
 
       if (id) {
         const decodedId = decodeURIComponent(id);
+        {
+          const companyIdForRead =
+            tableName === "settings_kv"
+              ? parseLegacyPath(decodedId).companyId || null
+              : resolveScopeCompanyId({
+                  url,
+                  basePath: basePathDecoded,
+                  id,
+                  moduleName,
+                  resource,
+                });
+          const selfRead = isSelfUserScoped({
+            uid: verifiedUser.uid,
+            companyId: companyIdForRead,
+            requestUserId: url.searchParams.get("userId"),
+            rowId: decodedId,
+            userScopedTable: USER_SCOPED_TABLES.has(tableName),
+          });
+          if (!selfRead)
+            await enforceCompanyScope(verifiedUser.uid, companyIdForRead, {
+              method,
+              moduleName,
+              resource,
+              tableName,
+            });
+        }
         let data: Record<string, unknown> | null = null;
         if (TABLES_WITH_CODE_PK.has(tableName)) {
           const res = await supabaseAdmin
@@ -2373,6 +2503,27 @@ Deno.serve(async (req) => {
 
       let q = supabaseAdmin.from(tableName).select("*");
       const basePath = basePathDecoded;
+      {
+        const companyIdForList = resolveScopeCompanyId({
+          url,
+          basePath: basePathDecoded,
+          moduleName,
+          resource,
+        });
+        const selfList = isSelfUserScoped({
+          uid: verifiedUser.uid,
+          companyId: companyIdForList,
+          requestUserId: url.searchParams.get("userId"),
+          userScopedTable: USER_SCOPED_TABLES.has(tableName),
+        });
+        if (!selfList)
+          await enforceCompanyScope(verifiedUser.uid, companyIdForList, {
+            method,
+            moduleName,
+            resource,
+            tableName,
+          });
+      }
 
       // Messenger tables use company_id/site_id/subsite_id — not base_path (production schema).
       if (basePath && MESSENGER_PAYLOAD_TABLES.has(tableName)) {
@@ -2555,6 +2706,63 @@ Deno.serve(async (req) => {
       const { scope } = pickScope(body, tableName);
       const payload =
         body.data || body.updates || body.invite || body.params || body;
+
+      // Fix A: company-scope authorization gate (staged via OPS_AUTHZ_ENFORCE).
+      // `company_user_memberships` writes are intentionally NOT gated here — the
+      // join/invite flow must be validated server-side first (Fix B); until then
+      // we only log them so we can measure volume.
+      {
+        const writeRowId = id ? decodeURIComponent(id) : "";
+        const writeUserId = String(
+          (body as Record<string, unknown>)?.userId ??
+            url.searchParams.get("userId") ??
+            (scope as Record<string, unknown>)?.user_id ??
+            "",
+        ).trim();
+        let companyIdForWrite: string | null;
+        if (tableName === "settings_kv") {
+          const kvRaw =
+            (body as Record<string, unknown>)?.path ??
+            url.searchParams.get("path") ??
+            id;
+          const kvId = kvRaw ? decodeURIComponent(String(kvRaw)) : "";
+          companyIdForWrite = firstCompanyId(
+            (scope as Record<string, unknown>)?.company_id,
+            kvId ? parseLegacyPath(kvId).companyId : null,
+            (body as Record<string, unknown>)?.companyId,
+          );
+        } else {
+          companyIdForWrite = resolveScopeCompanyId({
+            url,
+            basePath: resolveBodyBasePath(body),
+            scope,
+            body,
+            id,
+            moduleName,
+            resource,
+          });
+        }
+        if (tableName === "company_user_memberships") {
+          console.warn(
+            `ops-router authz: membership write (deferred to Fix B) uid=${verifiedUser.uid} ${method} ${moduleName}/${resource}`,
+          );
+        } else {
+          const writeSelf = isSelfUserScoped({
+            uid: verifiedUser.uid,
+            companyId: companyIdForWrite,
+            requestUserId: writeUserId,
+            rowId: writeRowId,
+            userScopedTable: USER_SCOPED_TABLES.has(tableName),
+          });
+          if (!writeSelf)
+            await enforceCompanyScope(verifiedUser.uid, companyIdForWrite, {
+              method,
+              moduleName,
+              resource,
+              tableName,
+            });
+        }
+      }
 
       // PATCH/PUT: SPA sends basePath only in JSON body (Stock/POS PATCH omits URL query). Merge Postgres row + Lightspeed mirror + inbound patch.
       if (
@@ -2807,6 +3015,11 @@ Deno.serve(async (req) => {
         const companyId = url.searchParams.get("companyId");
         const userId = url.searchParams.get("userId");
         if (!companyId || !userId) return json({ ok: true, success: true });
+        // Membership removal authorization is handled in Fix B (admin/self only);
+        // logged here for visibility during the staged rollout.
+        console.warn(
+          `ops-router authz: membership delete (deferred to Fix B) uid=${verifiedUser.uid} companyId=${companyId} targetUser=${userId}`,
+        );
         const { error } = await supabaseAdmin
           .from(tableName)
           .delete()
@@ -2822,6 +3035,12 @@ Deno.serve(async (req) => {
         const companyId = url.searchParams.get("companyId");
         const siteId = url.searchParams.get("siteId");
         if (!id) return json({ ok: true, success: true });
+        await enforceCompanyScope(verifiedUser.uid, firstCompanyId(companyId), {
+          method,
+          moduleName,
+          resource,
+          tableName,
+        });
         let q = supabaseAdmin
           .from(tableName)
           .delete()
@@ -2835,10 +3054,47 @@ Deno.serve(async (req) => {
       }
 
       if (!id) return json({ ok: true, success: true });
+      const delId = decodeURIComponent(id);
+      {
+        let delCompanyId: string | null = url.searchParams.get("companyId");
+        if (!delCompanyId) {
+          // Resolve the row's owning company so we never delete cross-tenant by bare id.
+          try {
+            const probe = await supabaseAdmin
+              .from(tableName)
+              .select("*")
+              .eq("id", delId)
+              .maybeSingle();
+            const prow = probe.data as Record<string, unknown> | null;
+            delCompanyId = firstCompanyId(
+              prow?.company_id,
+              prow?.base_path
+                ? parseLegacyPath(String(prow.base_path)).companyId
+                : null,
+            );
+          } catch {
+            // Column may not exist on this table; leave unscoped (logged by the gate).
+          }
+        }
+        const delSelf = isSelfUserScoped({
+          uid: verifiedUser.uid,
+          companyId: delCompanyId,
+          requestUserId: url.searchParams.get("userId"),
+          rowId: delId,
+          userScopedTable: USER_SCOPED_TABLES.has(tableName),
+        });
+        if (!delSelf)
+          await enforceCompanyScope(verifiedUser.uid, delCompanyId, {
+            method,
+            moduleName,
+            resource,
+            tableName,
+          });
+      }
       const { error } = await supabaseAdmin
         .from(tableName)
         .delete()
-        .eq("id", decodeURIComponent(id));
+        .eq("id", delId);
       if (error && !isMissingTableError(error))
         throw new Error(formatThrownError(error));
       return json({ ok: true, success: true });
