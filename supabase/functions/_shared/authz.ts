@@ -64,6 +64,41 @@ export function isSelfUserScoped(opts: {
   return false
 }
 
+/**
+ * Pure: is a `site_invites` row currently usable for `companyId`?
+ * Usable = same company, not expired, and status is empty/"pending".
+ */
+export function isSiteInviteUsable(
+  row: { company_id?: unknown; expires_at?: unknown; status?: unknown } | null | undefined,
+  companyId: string,
+  nowMs: number,
+): boolean {
+  if (!row || !companyId) return false
+  if (String(row.company_id || "") !== companyId) return false
+  const exp = Number(row.expires_at || 0)
+  if (exp && exp <= nowMs) return false
+  const status = String(row.status || "").toLowerCase()
+  if (status && status !== "pending") return false
+  return true
+}
+
+/**
+ * Pure: is an `employee_join_codes` row currently usable for `companyId`?
+ * Usable = same company, not revoked, not expired.
+ */
+export function isEmployeeJoinCodeUsable(
+  row: { company_id?: unknown; expires_at?: unknown; revoked?: unknown } | null | undefined,
+  companyId: string,
+  nowMs: number,
+): boolean {
+  if (!row || !companyId) return false
+  if (String(row.company_id || "") !== companyId) return false
+  if (row.revoked) return false
+  const exp = Number(row.expires_at || 0)
+  if (exp && exp <= nowMs) return false
+  return true
+}
+
 /** Recognizes Postgres/PostgREST "table does not exist" style errors. */
 export function isMissingTableError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false

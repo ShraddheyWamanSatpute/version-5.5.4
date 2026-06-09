@@ -8,6 +8,8 @@ import {
   readAuthzMode,
   firstCompanyId,
   isSelfUserScoped,
+  isSiteInviteUsable,
+  isEmployeeJoinCodeUsable,
 } from "../_shared/authz.ts";
 
 const corsHeaders = {
@@ -1684,6 +1686,110 @@ async function enforceCompanyScope(
   console.warn(`ops-router authz WOULD-DENY uid=${uid} companyId=${companyId} ${tag}`);
 }
 
+// ===== Fix B: membership / join authorization =====
+// `company_user_memberships` writes are how a user gains access to a company, so
+// they can't be gated by company-membership alone (a joining user has none yet).
+// Instead: existing members / the company creator / platform staff may manage
+// memberships, and a user may add THEIR OWN membership only by presenting a valid
+// server-verified invite/join code. Staged by the same OPS_AUTHZ_ENFORCE flag.
+
+/**
+ * True when `code` is a currently-valid site invite or employee join code for
+ * `companyId` (matching company, unexpired, not consumed/revoked).
+ */
+async function validateJoinCode(companyId: string, code: string): Promise<boolean> {
+  if (!companyId || !code) return false;
+  const now = Date.now();
+
+  const site = await supabaseAdmin
+    .from("site_invites")
+    .select("company_id,expires_at,status")
+    .eq("code", code)
+    .maybeSingle();
+  if (site.error && !isMissingTableError(site.error))
+    throw new Error(formatThrownError(site.error));
+  if (isSiteInviteUsable(site.data as Record<string, unknown> | null, companyId, now))
+    return true;
+
+  const emp = await supabaseAdmin
+    .from("employee_join_codes")
+    .select("company_id,expires_at,revoked")
+    .eq("code", code)
+    .maybeSingle();
+  if (emp.error && !isMissingTableError(emp.error))
+    throw new Error(formatThrownError(emp.error));
+  if (isEmployeeJoinCodeUsable(emp.data as Record<string, unknown> | null, companyId, now))
+    return true;
+
+  return false;
+}
+
+/** Authorize a write to `company_user_memberships`. Honors AUTHZ_MODE. */
+async function enforceMembershipWrite(args: {
+  uid: string;
+  payload: unknown;
+  scope: Record<string, unknown>;
+  body: Record<string, unknown>;
+  method: string;
+  moduleName?: string;
+  resource?: string;
+}): Promise<void> {
+  if (AUTHZ_MODE === "off") return;
+  const p =
+    args.payload && typeof args.payload === "object"
+      ? (args.payload as Record<string, unknown>)
+      : {};
+  const companyId = firstCompanyId(
+    p.company_id,
+    p.companyId,
+    p.companyID,
+    (args.scope as Record<string, unknown>)?.company_id,
+  );
+  const targetUserId = String(
+    p.user_id ?? p.userId ?? args.body?.userId ?? "",
+  ).trim();
+  const joinCode = String(args.body?.joinCode ?? args.body?.code ?? "").trim();
+
+  // Existing members / company creator / platform staff may manage memberships
+  // (company creation by the creator, admins adding teammates or changing roles).
+  let manage = false;
+  if (companyId) {
+    try {
+      manage = await hasCompanyAccess(args.uid, companyId);
+    } catch (e) {
+      if (AUTHZ_MODE === "on") throw e;
+      console.warn(
+        `ops-router authz: membership access-check error (allowing in log mode): ${formatThrownError(e)}`,
+      );
+      return;
+    }
+  }
+  if (manage) return;
+
+  // Otherwise the only allowed write is a user adding THEIR OWN membership while
+  // presenting a valid invite/join code for that company (onboarding).
+  let joinOk = false;
+  if (companyId && joinCode && (!targetUserId || targetUserId === args.uid)) {
+    try {
+      joinOk = await validateJoinCode(companyId, joinCode);
+    } catch (e) {
+      if (AUTHZ_MODE === "on") throw e;
+      console.warn(
+        `ops-router authz: join-code validation error (allowing in log mode): ${formatThrownError(e)}`,
+      );
+      return;
+    }
+  }
+  if (joinOk) return;
+
+  const detail = `uid=${args.uid} companyId=${companyId ?? ""} targetUser=${targetUserId} hasCode=${Boolean(joinCode)} ${args.method} ${args.moduleName ?? ""}/${args.resource ?? ""}`;
+  if (AUTHZ_MODE === "on") {
+    console.warn(`ops-router authz DENY membership write ${detail}`);
+    throw new Error("Forbidden");
+  }
+  console.warn(`ops-router authz WOULD-DENY membership write ${detail}`);
+}
+
 type NotificationScope = {
   companyId: string;
   siteId: string | null;
@@ -2707,10 +2813,9 @@ Deno.serve(async (req) => {
       const payload =
         body.data || body.updates || body.invite || body.params || body;
 
-      // Fix A: company-scope authorization gate (staged via OPS_AUTHZ_ENFORCE).
-      // `company_user_memberships` writes are intentionally NOT gated here — the
-      // join/invite flow must be validated server-side first (Fix B); until then
-      // we only log them so we can measure volume.
+      // Company-scope authorization gate (staged via OPS_AUTHZ_ENFORCE).
+      // `company_user_memberships` writes go through enforceMembershipWrite (Fix B:
+      // existing member/creator/staff, or self-add with a valid invite/join code).
       {
         const writeRowId = id ? decodeURIComponent(id) : "";
         const writeUserId = String(
@@ -2743,9 +2848,15 @@ Deno.serve(async (req) => {
           });
         }
         if (tableName === "company_user_memberships") {
-          console.warn(
-            `ops-router authz: membership write (deferred to Fix B) uid=${verifiedUser.uid} ${method} ${moduleName}/${resource}`,
-          );
+          await enforceMembershipWrite({
+            uid: verifiedUser.uid,
+            payload,
+            scope,
+            body,
+            method,
+            moduleName,
+            resource,
+          });
         } else {
           const writeSelf = isSelfUserScoped({
             uid: verifiedUser.uid,
@@ -3015,11 +3126,27 @@ Deno.serve(async (req) => {
         const companyId = url.searchParams.get("companyId");
         const userId = url.searchParams.get("userId");
         if (!companyId || !userId) return json({ ok: true, success: true });
-        // Membership removal authorization is handled in Fix B (admin/self only);
-        // logged here for visibility during the staged rollout.
-        console.warn(
-          `ops-router authz: membership delete (deferred to Fix B) uid=${verifiedUser.uid} companyId=${companyId} targetUser=${userId}`,
-        );
+        // Fix B: a user may remove their own membership (leave); removing anyone
+        // else requires existing access (member/creator/staff) to that company.
+        if (AUTHZ_MODE !== "off") {
+          const selfRemove = userId === verifiedUser.uid;
+          let manage = false;
+          if (!selfRemove && companyId) {
+            try {
+              manage = await hasCompanyAccess(verifiedUser.uid, companyId);
+            } catch (e) {
+              if (AUTHZ_MODE === "on") throw e;
+            }
+          }
+          if (!selfRemove && !manage) {
+            const detail = `uid=${verifiedUser.uid} companyId=${companyId} targetUser=${userId}`;
+            if (AUTHZ_MODE === "on") {
+              console.warn(`ops-router authz DENY membership delete ${detail}`);
+              throw new Error("Forbidden");
+            }
+            console.warn(`ops-router authz WOULD-DENY membership delete ${detail}`);
+          }
+        }
         const { error } = await supabaseAdmin
           .from(tableName)
           .delete()

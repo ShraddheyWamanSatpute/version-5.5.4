@@ -6,7 +6,11 @@ import {
   firstCompanyId,
   isSelfUserScoped,
   isMissingTableError,
+  isSiteInviteUsable,
+  isEmployeeJoinCodeUsable,
 } from "./authz.ts"
+
+const NOW = 1_000_000
 
 const envFrom = (v: string | undefined) => (k: string) => (k === "OPS_AUTHZ_ENFORCE" ? v : undefined)
 
@@ -59,6 +63,34 @@ Deno.test("isSelfUserScoped: a resolvable company scope always wins (no bypass)"
 Deno.test("isSelfUserScoped: another user's id is never self", () => {
   assertEquals(isSelfUserScoped({ uid: "u1", companyId: null, requestUserId: "u2" }), false)
   assertEquals(isSelfUserScoped({ uid: "", companyId: null, requestUserId: "" }), false)
+})
+
+Deno.test("isSiteInviteUsable: valid pending invite for the company", () => {
+  assertEquals(isSiteInviteUsable({ company_id: "c1", status: "pending", expires_at: NOW + 1000 }, "c1", NOW), true)
+  // empty status counts as pending
+  assertEquals(isSiteInviteUsable({ company_id: "c1", expires_at: NOW + 1000 }, "c1", NOW), true)
+  // no expiry => no expiry check
+  assertEquals(isSiteInviteUsable({ company_id: "c1", status: "pending" }, "c1", NOW), true)
+})
+
+Deno.test("isSiteInviteUsable: rejects wrong company, expired, or consumed", () => {
+  assertEquals(isSiteInviteUsable({ company_id: "other", status: "pending" }, "c1", NOW), false)
+  assertEquals(isSiteInviteUsable({ company_id: "c1", status: "pending", expires_at: NOW - 1 }, "c1", NOW), false)
+  assertEquals(isSiteInviteUsable({ company_id: "c1", status: "accepted" }, "c1", NOW), false)
+  assertEquals(isSiteInviteUsable(null, "c1", NOW), false)
+  assertEquals(isSiteInviteUsable({ company_id: "c1", status: "pending" }, "", NOW), false)
+})
+
+Deno.test("isEmployeeJoinCodeUsable: valid non-revoked code for the company", () => {
+  assertEquals(isEmployeeJoinCodeUsable({ company_id: "c1", expires_at: NOW + 1000 }, "c1", NOW), true)
+  assertEquals(isEmployeeJoinCodeUsable({ company_id: "c1" }, "c1", NOW), true)
+})
+
+Deno.test("isEmployeeJoinCodeUsable: rejects wrong company, revoked, or expired", () => {
+  assertEquals(isEmployeeJoinCodeUsable({ company_id: "other" }, "c1", NOW), false)
+  assertEquals(isEmployeeJoinCodeUsable({ company_id: "c1", revoked: true }, "c1", NOW), false)
+  assertEquals(isEmployeeJoinCodeUsable({ company_id: "c1", expires_at: NOW - 1 }, "c1", NOW), false)
+  assertEquals(isEmployeeJoinCodeUsable(null, "c1", NOW), false)
 })
 
 Deno.test("isMissingTableError recognizes PostgREST/PG codes and messages", () => {

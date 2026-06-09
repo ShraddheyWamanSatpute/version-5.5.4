@@ -1434,10 +1434,12 @@ export const addUserToCompanyInDb: typeof firebaseProvider.addUserToCompanyInDb 
   companyData: any,
 ): Promise<void> => {
   const accountRole = String(companyData?.accountRole || companyData?.role || "staff").trim() || "staff"
-  const embedded =
-    companyData && typeof companyData === "object"
-      ? ({ ...companyData, accountRole } as Record<string, unknown>)
-      : ({ accountRole } as Record<string, unknown>)
+  // `joinCode` authorizes a self-join server-side (Fix B). It is sent alongside the
+  // membership payload (not stored as a column or inside the embedded `data` jsonb).
+  const joinCode = companyData?.joinCode ? String(companyData.joinCode) : ""
+  const { joinCode: _omitJoinCode, ...companyDataForEmbed } =
+    companyData && typeof companyData === "object" ? (companyData as Record<string, any>) : {}
+  const embedded = { ...companyDataForEmbed, accountRole } as Record<string, unknown>
 
   await authedDataFetch(`/company/memberships`, {
     method: "POST",
@@ -1456,6 +1458,7 @@ export const addUserToCompanyInDb: typeof firebaseProvider.addUserToCompanyInDb 
         is_default: Boolean(companyData?.isDefault),
         data: embedded,
       },
+      ...(joinCode ? { joinCode } : {}),
     }),
   })
 }
