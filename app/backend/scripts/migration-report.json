@@ -1,0 +1,45 @@
+{
+  "timestamp": "2026-05-19T08:57:52.387Z",
+  "stats": {
+    "tables": {
+      "company_permissions": {
+        "inserted": 17,
+        "errors": 0
+      },
+      "companies": {
+        "inserted": 7,
+        "errors": 0
+      },
+      "company_setups": {
+        "inserted": 4,
+        "errors": 0
+      },
+      "company_user_memberships": {
+        "inserted": 22,
+        "errors": 0
+      },
+      "company_section_settings": {
+        "inserted": 8,
+        "errors": 0
+      },
+      "checklist_completions": {
+        "inserted": 6325,
+        "errors": 0
+      },
+      "company_sites": {
+        "inserted": 8,
+        "errors": 1
+      },
+      "company_subsites": {
+        "inserted": 4,
+        "errors": 0
+      }
+    },
+    "errors": [
+      {
+        "table": "company_sites",
+        "error": "TypeError: fetch failed"
+      }
+    ]
+  }
+}

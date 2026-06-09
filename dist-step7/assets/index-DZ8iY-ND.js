@@ -1,0 +1,1 @@
+import{a as o}from"./index-Dq4gdPfn.js";import{r as i,a as r}from"./index-DsWlDopV.js";import{g as s}from"./index-D_23gIjs.js";function a(e,n){return i(2,arguments),r(e).getTime()-r(n).getTime()}function g(e,n,f){i(2,arguments);var t=a(e,n)/o;return s()(t)}export{a,g as d};

@@ -1,0 +1,1 @@
+import{createClient as e}from"./index-DOA_foPt.js";import{APP_KEYS as s}from"./keys-Dmb0T9ng.js";const a=s.supabase.url,t=s.supabase.anonKey,o=e(a,t,{auth:{autoRefreshToken:!0,persistSession:!0,storageKey:"sb-app-auth-token"}});o.auth;export{o as s};

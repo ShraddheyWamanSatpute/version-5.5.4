@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Open Banking logo">
+  <rect width="256" height="256" rx="48" fill="#1B5E20"/>
+  <text x="128" y="105" text-anchor="middle" font-family="Inter, Arial, Helvetica, sans-serif" font-size="58" font-weight="800" fill="#ffffff" letter-spacing="0">OB</text>
+  <text x="128" y="164" text-anchor="middle" font-family="Inter, Arial, Helvetica, sans-serif" font-size="25" font-weight="700" fill="#ffffff" letter-spacing="0">Open Banking</text>
+</svg>

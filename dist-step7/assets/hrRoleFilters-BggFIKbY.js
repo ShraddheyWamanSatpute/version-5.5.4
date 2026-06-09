@@ -1,0 +1,1 @@
+function i(e){return[String(e.id||"").trim().toLowerCase(),String(e.name||"").trim().toLowerCase(),String(e.label||"").trim().toLowerCase()].filter(Boolean).some(r=>r==="owner"||r==="system owner"||r==="system_owner"||r==="system-owner")}function n(e){return(e||[]).filter(t=>!i(t))}export{n as f,i};

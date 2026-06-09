@@ -1,0 +1,114 @@
+{
+  "timestamp": "2026-04-16T21:09:14.764Z",
+  "summary": {
+    "totalModules": 12,
+    "migratedModules": 0,
+    "totalRecords": 0,
+    "migratedRecords": 0,
+    "successRate": "0.00%",
+    "recordSuccessRate": "0%"
+  },
+  "errors": [],
+  "tablesMigrated": [
+    {
+      "clients": "supply_clients",
+      "orders": "supply_orders",
+      "deliveries": "supply_deliveries",
+      "clientInvites": "supply_client_invites",
+      "supplierConnections": "supply_supplier_connections",
+      "settings": "supply_settings"
+    },
+    {
+      "accounts": "finance_accounts",
+      "transactions": "finance_transactions",
+      "bills": "finance_bills",
+      "invoices": "finance_invoices",
+      "contacts": "finance_contacts",
+      "budgets": "finance_budgets",
+      "payments": "finance_payments",
+      "bankAccounts": "finance_bank_accounts",
+      "exchangeRates": "finance_exchange_rates",
+      "journals": "finance_journals",
+      "dimensions": "finance_dimensions",
+      "periodLocks": "finance_period_locks",
+      "openingBalances": "finance_opening_balances"
+    },
+    {
+      "products": "stock_products",
+      "items": "stock_items",
+      "counts": "stock_counts",
+      "transfers": "stock_transfers",
+      "locations": "stock_locations",
+      "suppliers": "stock_suppliers",
+      "purchaseOrders": "purchase_orders",
+      "parLevelProfiles": "par_level_profiles"
+    },
+    {
+      "companies": "companies",
+      "permissions": "company_permissions",
+      "configs": "company_configs",
+      "setups": "company_setups",
+      "sites": "company_sites",
+      "subsites": "company_subsites"
+    },
+    {
+      "employees": "employees",
+      "departments": "departments",
+      "roles": "roles",
+      "schedules": "schedules",
+      "timeOffRequests": "time_off_requests",
+      "attendances": "attendances",
+      "trainings": "trainings",
+      "benefits": "benefits",
+      "payrollRuns": "payroll_runs",
+      "performanceReviews": "performance_reviews"
+    },
+    {
+      "bookings": "bookings",
+      "tables": "booking_tables",
+      "statuses": "booking_statuses",
+      "types": "booking_types",
+      "waitlistEntries": "waitlist_entries",
+      "customers": "booking_customers",
+      "tags": "booking_tags",
+      "floorPlans": "floor_plans"
+    },
+    {
+      "bills": "pos_bills",
+      "billItems": "pos_bill_items",
+      "sales": "pos_sales",
+      "paymentTypes": "pos_payment_types",
+      "devices": "pos_devices",
+      "tables": "pos_tables",
+      "floorPlans": "pos_floor_plans",
+      "discounts": "pos_discounts",
+      "promotions": "pos_promotions"
+    },
+    {
+      "notifications": "notifications",
+      "notificationReads": "notification_reads",
+      "notificationSettings": "notification_settings"
+    },
+    {
+      "conversations": "conversations",
+      "conversationMembers": "conversation_members",
+      "messages": "messages",
+      "messageReactions": "message_reactions",
+      "draftMessages": "draft_messages"
+    },
+    {
+      "locations": "locations",
+      "locationProducts": "location_products"
+    },
+    {
+      "products": "products",
+      "productCategories": "product_categories"
+    },
+    {
+      "userProfiles": "user_profiles",
+      "personalSettings": "personal_settings",
+      "preferences": "preferences",
+      "businessSettings": "business_settings"
+    }
+  ]
+}

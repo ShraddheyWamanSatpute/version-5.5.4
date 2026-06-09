@@ -1,0 +1,1 @@
+import{r as m,a as e}from"./index-DsWlDopV.js";function o(n,r){m(2,arguments);var t=e(n).getTime(),i=e(r.start).getTime(),a=e(r.end).getTime();if(!(i<=a))throw new RangeError("Invalid interval");return t>=i&&t<=a}export{o as i};

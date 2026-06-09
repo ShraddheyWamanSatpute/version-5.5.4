@@ -1,0 +1,39 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Supabase Edge env files with real secrets (never commit)
+supabase/functions/*.local.env
+supabase/functions/.env*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Large data files
+final_data/stop-test-8025f-default-rtdb-export (3).json
+*-default-rtdb-export*.json
+stop-stock-*.json
+
+# Local browser / tooling artifacts
+tmp-edge-profile/
+
+# Supabase CLI link metadata (local only)
+supabase/.temp/

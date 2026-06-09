@@ -1,0 +1,21 @@
+{
+  "projects": {
+    "default": "stop-test-8025f",
+    "main": "stop-stock-a22f5",
+    "test": "stop-test-8025f",
+    "live": "onestop-f493a"
+  },
+  "targets": {
+    "stop-test-8025f": {
+      "hosting": {
+        "test": ["stop-test-8025f"]
+      }
+    },
+    "onestop-f493a": {
+      "hosting": {
+        "live": ["onestop-f493a"]
+      }
+    }
+  },
+  "etags": {}
+}

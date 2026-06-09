@@ -1,0 +1,1 @@
+import{c as o,j as s}from"./main-Cio9DHSN.js";const r=o(s.jsx("path",{d:"M12 8V4l8 8-8 8v-4H4V8z"}),"Forward"),t=o(s.jsx("path",{d:"M10 9V5l-7 7 7 7v-4.1c5 0 8.5 1.6 11 5.1-1-5-4-10-11-11"}),"Reply");export{r as F,t as R};

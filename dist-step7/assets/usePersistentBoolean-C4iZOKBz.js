@@ -1,0 +1,1 @@
+import{r as n}from"./firebase-all-DKnch7Rp.js";function u(e,r){if(typeof window>"u")return r;try{const t=window.localStorage.getItem(e);return t===null?r:t==="true"}catch{return r}}function s(e,r){const[t,o]=n.useState(()=>u(e,r));return n.useEffect(()=>{try{window.localStorage.setItem(e,String(t))}catch{}},[e,t]),[t,o]}export{s as u};

@@ -1,0 +1,8 @@
+{
+  "app": "1stop",
+  "service": "frontend",
+  "environment": "unknown",
+  "version": "5.5.1",
+  "gitSha": "19adc84",
+  "buildTime": "2026-05-27T07:42:59.843Z"
+}

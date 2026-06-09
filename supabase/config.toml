@@ -1,0 +1,103 @@
+# Supabase CLI (https://supabase.com/docs/guides/cli/config)
+# Link the repo once: npx supabase@latest link --project-ref <your-ref>
+
+# These functions perform their own Firebase ID-token verification via the
+# `x-firebase-authorization` header. Supabase's gateway-level JWT verification
+# (verify_jwt = true, the default) intercepts the CORS preflight and returns
+# canned headers that DO NOT include our custom header, which causes
+# "Request header field x-firebase-authorization is not allowed" errors. We
+# therefore disable Supabase JWT verification for every function that does its
+# own Firebase auth — the function code itself still enforces the JWT check.
+
+[functions.lightspeed-k]
+verify_jwt = false
+
+[functions.square-k]
+verify_jwt = false
+
+[functions.deliverect-k]
+verify_jwt = false
+
+[functions.fourth-k]
+verify_jwt = false
+
+[functions.harri-k]
+verify_jwt = false
+
+[functions.mapal-one-k]
+verify_jwt = false
+
+[functions.rekki-k]
+verify_jwt = false
+
+[functions.vitamojo-k]
+verify_jwt = false
+
+[functions.marketman-k]
+verify_jwt = false
+
+[functions.mailbox-secret-settings]
+verify_jwt = false
+
+[functions.stock-order-email]
+verify_jwt = false
+
+[functions.hr-employee-invite-email]
+verify_jwt = false
+
+[functions.oauth-status]
+verify_jwt = false
+
+[functions.oauth-google]
+verify_jwt = false
+
+[functions.oauth-google-calendar]
+verify_jwt = false
+
+[functions.oauth-outlook]
+verify_jwt = false
+
+[functions.oauth-disconnect]
+verify_jwt = false
+
+[functions.calendar-api]
+verify_jwt = false
+
+[functions.admin-email]
+verify_jwt = false
+
+[functions.admin-kv]
+verify_jwt = false
+
+[functions.admin-social]
+verify_jwt = false
+
+[functions.admin-staff-invites]
+verify_jwt = false
+
+[functions.gmail-send]
+verify_jwt = false
+
+[functions.ops-router]
+verify_jwt = false
+
+[functions.hr-secure-data]
+verify_jwt = false
+
+[functions.hmrc-secure-tokens]
+verify_jwt = false
+
+[functions.hmrc-tests]
+verify_jwt = false
+
+[functions.storage-upload]
+verify_jwt = false
+
+[functions.web-push-send]
+verify_jwt = false
+
+[functions.analytics-usage]
+verify_jwt = false
+
+[functions.bug-report-autoreply]
+verify_jwt = false

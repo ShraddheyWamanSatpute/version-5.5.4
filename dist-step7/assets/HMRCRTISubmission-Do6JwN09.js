@@ -1,0 +1,1 @@
+const n=s=>{throw new Error(`[hmrc] ${s} is no longer available in the client bundle. Use Supabase Edge Functions.`)},o=async()=>n("submitFPSForPayrollRun"),t=async()=>n("submitEPS");export{t as a,o as s};

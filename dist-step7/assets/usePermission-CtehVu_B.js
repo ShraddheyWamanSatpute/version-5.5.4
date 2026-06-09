@@ -1,0 +1,1 @@
+import{u as c}from"./CompanyContext--Zb0A4LT.js";const m=()=>{const{hasPermission:r}=c();return{canView:(e,n,t,s)=>r(e,n||"","view",t,s),canEdit:(e,n,t,s)=>r(e,n||"","edit",t,s),canDelete:(e,n,t,s)=>r(e,n||"","delete",t,s),hasPermission:r}};export{m as u};
