@@ -111,6 +111,7 @@ export async function acceptSiteInvite(_inviteCode: string, _userId: string) {
       accessLevel: invite.subsiteId ? "subsite" : "site",
       joinedAt: Date.now(),
       isDefault: true,
+      joinCode: _inviteCode,
     })
 
     // Best-effort mark accepted (non-blocking if table policies block updates)
@@ -177,6 +178,7 @@ export async function acceptEmployeeInvite(_inviteCode: string, _userId: string)
       email: employeeEmail || undefined,
       joinedAt: now,
       isDefault: true,
+      joinCode: _inviteCode,
     })
 
     if (join.employeeId) {

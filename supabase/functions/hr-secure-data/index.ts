@@ -1,6 +1,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2"
 import { getFirebaseBearerToken, verifyFirebaseIdToken } from "../_shared/firebaseAuth.ts"
-import { SERVER_KEYS } from "../_shared/serverKeys.ts"
+import { SERVER_KEYS, getEnv } from "../_shared/serverKeys.ts"
+import { readAuthzMode, userHasCompanyAccess } from "../_shared/authz.ts"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -36,19 +37,36 @@ function parseCompanyIdFromHrPath(hrPath: string): string {
   return m[1]
 }
 
-async function assertCompanyAccess(uid: string, companyId: string) {
-  // Minimal access check: require membership row in `company_permissions` table if present,
-  // otherwise allow (migration window). This keeps the function from hard-failing while
-  // permissions are still being migrated.
-  const { data, error } = await supabaseAdmin
-    .from("company_permissions")
-    .select("id")
-    .eq("company_id", companyId)
-    .eq("user_id", uid)
-    .limit(1)
+// Staged enforcement, shared with ops-router via OPS_AUTHZ_ENFORCE
+// (default "log": compute + log would-be denials but ALLOW — zero behavior change).
+const AUTHZ_MODE = readAuthzMode(getEnv)
 
-  if (error) return
-  if (Array.isArray(data) && data.length > 0) return
+async function assertCompanyAccess(uid: string, companyId: string) {
+  // Real check: super-admin / active integration-staff, OR a membership row in
+  // `company_user_memberships`, OR the company creator. (The previous version
+  // queried the wrong table and never threw, so it allowed everyone.)
+  if (AUTHZ_MODE === "off") return
+
+  let allowed = false
+  try {
+    allowed = await userHasCompanyAccess(supabaseAdmin, uid, companyId)
+  } catch (e) {
+    // Don't hard-fail on transient/lookup errors while observing in log mode.
+    if (AUTHZ_MODE === "on") throw e
+    console.warn(
+      `hr-secure-data authz: check error (allowing in log mode) uid=${uid} companyId=${companyId}: ${e instanceof Error ? e.message : String(e)}`,
+    )
+    return
+  }
+  if (allowed) return
+
+  if (AUTHZ_MODE === "on") {
+    console.warn(`hr-secure-data authz DENY uid=${uid} companyId=${companyId}`)
+    const err = new Error("Forbidden") as Error & { status?: number }
+    err.status = 403
+    throw err
+  }
+  console.warn(`hr-secure-data authz WOULD-DENY uid=${uid} companyId=${companyId}`)
 }
 
 function normalizeBasePathFromHrPath(hrPath: string): string {
@@ -224,7 +242,12 @@ Deno.serve(async (req) => {
 
     return json({ ok: false, error: "Unknown action" }, 404)
   } catch (e) {
-    return json({ ok: false, error: e instanceof Error ? e.message : String(e) }, 500)
+    const status =
+      (e as { status?: number })?.status === 403 ||
+      (e instanceof Error && e.message === "Forbidden")
+        ? 403
+        : 500
+    return json({ ok: false, error: e instanceof Error ? e.message : String(e) }, status)
   }
 })
 
