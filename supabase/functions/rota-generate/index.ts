@@ -4,7 +4,8 @@ import {
   getFirebaseBearerToken,
   verifyFirebaseIdToken,
 } from "../_shared/firebaseAuth.ts";
-import { SERVER_KEYS } from "../_shared/serverKeys.ts";
+import { SERVER_KEYS, getEnv } from "../_shared/serverKeys.ts";
+import { readAuthzMode, enforceCompanyAccess } from "../_shared/authz.ts";
 import { DAYPARTS, DEFAULT_SETTINGS, RoleKey, DayPartKey, SolverSettings, ROLE_MODELS } from "./modules/config.ts";
 import { forecastDays } from "./modules/forecast.ts";
 import { buildDemandPlan, DayPartDemand } from "./modules/demand.ts";
@@ -788,7 +789,7 @@ Deno.serve(async (req: Request) => {
   try {
     const token = getFirebaseBearerToken(req);
     if (!token) return json({ ok: false, error: "Missing bearer token" }, 401);
-    await verifyFirebaseIdToken(token, {
+    const user = await verifyFirebaseIdToken(token, {
       projectId: SERVER_KEYS.firebase.projectId,
     });
     const body = (await req.json().catch(() => ({}))) as Record<
@@ -808,6 +809,13 @@ Deno.serve(async (req: Request) => {
     if (!startDate) return json({ ok: false, error: "Missing startDate" }, 400);
     if (!basePathInput)
       return json({ ok: false, error: "Missing basePath" }, 400);
+    await enforceCompanyAccess(
+      supabaseAdmin,
+      user.uid,
+      parseLegacyPath(basePath).companyId || null,
+      readAuthzMode(getEnv),
+      "rota-generate",
+    );
     const settings = await loadSettings(basePath);
     if (Number.isFinite(requestedBudget) && requestedBudget >= 0)
       settings.periodBudget = requestedBudget;
@@ -852,9 +860,14 @@ Deno.serve(async (req: Request) => {
       forecast,
     });
   } catch (e) {
+    const status =
+      (e as { status?: number })?.status === 403 ||
+      (e instanceof Error && e.message === "Forbidden")
+        ? 403
+        : 500;
     return json(
       { ok: false, error: e instanceof Error ? e.message : String(e) },
-      500,
+      status,
     );
   }
 });

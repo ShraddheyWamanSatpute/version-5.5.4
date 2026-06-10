@@ -1,6 +1,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2"
 import { getFirebaseBearerToken, verifyFirebaseIdToken } from "../_shared/firebaseAuth.ts"
-import { SERVER_KEYS } from "../_shared/serverKeys.ts"
+import { SERVER_KEYS, getEnv } from "../_shared/serverKeys.ts"
+import { readAuthzMode, enforceCompanyAccess } from "../_shared/authz.ts"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -31,7 +32,7 @@ Deno.serve(async (req) => {
   try {
     const token = getFirebaseBearerToken(req)
     if (!token) return json({ ok: false, error: "Missing bearer token" }, 401)
-    await verifyFirebaseIdToken(token, { projectId: SERVER_KEYS.firebase.projectId })
+    const user = await verifyFirebaseIdToken(token, { projectId: SERVER_KEYS.firebase.projectId })
 
     const raw = await req.json().catch(() => ({}))
     const data = raw && typeof raw === "object" && "data" in raw ? (raw as any).data : raw
@@ -39,12 +40,27 @@ Deno.serve(async (req) => {
     const tokenDocId = String(input?.tokenDocId || "").trim()
     if (!tokenDocId) return json({ ok: false, error: "tokenDocId is required" }, 400)
 
+    // Token doc ids are `${companyId}_${siteId}_${subsiteId}_<provider>` (company
+    // ids are underscore-free); authorize the delete against the owning company.
+    await enforceCompanyAccess(
+      supabaseAdmin,
+      user.uid,
+      tokenDocId.split("_")[0] || null,
+      readAuthzMode(getEnv),
+      "oauth-disconnect",
+    )
+
     const { error } = await supabaseAdmin.from("oauth_tokens").delete().eq("id", tokenDocId)
     if (error) throw error
 
     return json({ success: true })
   } catch (e) {
-    return json({ ok: false, error: e instanceof Error ? e.message : String(e) }, 500)
+    const status =
+      (e as { status?: number })?.status === 403 ||
+      (e instanceof Error && e.message === "Forbidden")
+        ? 403
+        : 500
+    return json({ ok: false, error: e instanceof Error ? e.message : String(e) }, status)
   }
 })
 

@@ -1,10 +1,13 @@
 import { createClient } from "npm:@supabase/supabase-js@2"
 import { SERVER_KEYS, getEnv, requireEnv } from "../_shared/serverKeys.ts"
+import { getFirebaseBearerToken, verifyFirebaseIdToken } from "../_shared/firebaseAuth.ts"
+import { readAuthzMode, userHasCompanyAccess } from "../_shared/authz.ts"
+import { signOAuthState, verifyOAuthState, isSignedOAuthState } from "../_shared/oauthState.ts"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-firebase-authorization, x-client-info, apikey, content-type",
-  "Access-Control-Allow-Methods": "GET, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
 }
 
 function json(data: unknown, status = 200) {
@@ -147,13 +150,67 @@ async function fetchUserEmail(accessToken: string): Promise<string> {
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders })
-  if (req.method !== "GET") return json({ ok: false, error: "Method not allowed" }, 405)
+  if (req.method !== "GET" && req.method !== "POST") return json({ ok: false, error: "Method not allowed" }, 405)
 
   try {
     const url = new URL(req.url)
     const pathOp = url.pathname.replace(/\/+$/, "").split("/").pop() === "callback" ? "callback" : ""
     const op = String(url.searchParams.get("op") || pathOp || "oauth").trim()
     const redirectUri = resolveRedirectUri(req)
+
+    // Authenticated initiation: verify the caller + company membership, then return
+    // a Google authorize URL whose state is HMAC-signed (the callback verifies it).
+    if (op === "begin") {
+      const masterKey = (getEnv("EDGE_SECRETS_MASTER_KEY") || "").trim()
+      const authzMode = readAuthzMode(getEnv)
+      let bodyData: Record<string, unknown> = {}
+      if (req.method === "POST") {
+        const parsed = await req.json().catch(() => ({}))
+        bodyData = ((parsed && typeof parsed === "object" && "data" in parsed ? (parsed as any).data : parsed) || {}) as Record<string, unknown>
+      }
+      const pick = (a: string, b: string) =>
+        String((bodyData as any)?.[a] ?? (bodyData as any)?.[b] ?? url.searchParams.get(a) ?? url.searchParams.get(b) ?? "").trim()
+      const companyId = pick("company_id", "companyId")
+      const siteId = pick("site_id", "siteId") || "default"
+      const subsiteId = pick("subsite_id", "subsiteId") || "default"
+      const userId = pick("user_id", "userId") || "anonymous"
+      const returnUrl = pick("return_url", "returnUrl")
+      const returnPath = sanitizeReturnPath(pick("return_path", "returnPath"), "/Bookings/Settings")
+      const returnOrigin = sanitizeReturnOrigin(pick("return_origin", "returnOrigin") || req.headers.get("origin") || req.headers.get("referer") || "")
+
+      const fbToken = getFirebaseBearerToken(req)
+      let uid = ""
+      try {
+        if (fbToken) uid = String((await verifyFirebaseIdToken(fbToken, { projectId: SERVER_KEYS.firebase.projectId })).uid || "").trim()
+      } catch {
+        uid = ""
+      }
+      if (authzMode !== "off") {
+        if (!uid) {
+          console.warn("oauth-google begin DENY (unauthenticated)")
+          if (authzMode === "on") return json({ ok: false, error: "Unauthorized" }, 401)
+        } else if (companyId) {
+          let allowed = false
+          try {
+            allowed = await userHasCompanyAccess(supabaseAdmin, uid, companyId)
+          } catch (e) {
+            if (authzMode === "on") throw e
+          }
+          if (!allowed) {
+            console.warn(`oauth-google begin ${authzMode === "on" ? "DENY" : "WOULD-DENY"} (not a member) uid=${uid} company=${companyId}`)
+            if (authzMode === "on") return json({ ok: false, error: "Forbidden" }, 403)
+          }
+        }
+      }
+      if (!companyId) return json({ ok: false, error: "company_id is required" }, 400)
+      if (!masterKey) return json({ ok: false, error: "Server is missing the OAuth signing secret" }, 500)
+
+      const state = await signOAuthState(
+        { provider: "gmail", companyId, siteId, subsiteId, userId, returnUrl, returnPath, returnOrigin },
+        masterKey,
+      )
+      return json({ ok: true, url: authUrl({ redirectUri, state }) })
+    }
 
     if (op === "oauth") {
       const companyId = String(url.searchParams.get("company_id") || "").trim()
@@ -173,15 +230,34 @@ Deno.serve(async (req) => {
       const code = String(url.searchParams.get("code") || "").trim()
       const state = String(url.searchParams.get("state") || "").trim()
       const err = String(url.searchParams.get("error") || "").trim()
+      const masterKey = (getEnv("EDGE_SECRETS_MASTER_KEY") || "").trim()
+      const authzMode = readAuthzMode(getEnv)
 
       let decoded: any = null
       let redirectBase = "/Bookings/Settings"
       if (state) {
-        try {
-          decoded = JSON.parse(base64UrlDecode(state))
-          redirectBase = buildReturnRedirect(decoded, redirectBase)
-        } catch {
-          // ignore
+        if (isSignedOAuthState(state)) {
+          decoded = await verifyOAuthState(state, masterKey)
+          if (decoded) {
+            redirectBase = buildReturnRedirect(decoded, redirectBase)
+          } else if (authzMode !== "off") {
+            console.warn("oauth-google callback DENY (invalid/expired signed state)")
+            return redirect(`/Bookings/Settings?error=invalid_state`, 302)
+          }
+        } else {
+          // Legacy unsigned state (pre-signed flow).
+          try {
+            decoded = JSON.parse(base64UrlDecode(state))
+            redirectBase = buildReturnRedirect(decoded, redirectBase)
+          } catch {
+            decoded = null
+          }
+          if (authzMode === "on") {
+            console.warn("oauth-google callback DENY (unsigned legacy state)")
+            return redirect(`${redirectBase}?error=unsigned_state`, 302)
+          } else if (authzMode === "log") {
+            console.warn("oauth-google callback WOULD-DENY (unsigned legacy state; accepting in log mode)")
+          }
         }
       }
 

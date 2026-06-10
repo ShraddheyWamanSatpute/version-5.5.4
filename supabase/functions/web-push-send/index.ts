@@ -1,5 +1,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2"
 import { buildPushHTTPRequest } from "npm:@pushforge/builder@2.0.4"
+import { getFirebaseBearerToken, verifyFirebaseIdToken } from "../_shared/firebaseAuth.ts"
+import { readAuthzMode } from "../_shared/authz.ts"
 
 type PushSubscriptionJson = {
   endpoint: string
@@ -66,6 +68,44 @@ Deno.serve(async (req) => {
   try {
     const body = (await req.json()) as RequestBody
     if (!body?.payload?.title) return json({ error: "Missing payload.title" }, 400)
+
+    // ---- Authorization (staged via OPS_AUTHZ_ENFORCE) ----
+    // Server-to-server callers present the service-role key (full targeting).
+    // Browser callers must present a verified Firebase token and may only push to
+    // their own user_id. Unauthenticated requests are rejected when enforcing.
+    const authzMode = readAuthzMode((k) => Deno.env.get(k) || undefined)
+    const bearer = (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim()
+    const serviceRoleKey = (Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || Deno.env.get("SB_SERVICE_ROLE_KEY") || "").trim()
+    const isServiceCaller = Boolean(serviceRoleKey) && bearer === serviceRoleKey
+    let callerUid = ""
+    if (!isServiceCaller) {
+      const fbToken = getFirebaseBearerToken(req)
+      const projectId = (Deno.env.get("FIREBASE_PROJECT_ID") || "").trim()
+      if (fbToken && projectId) {
+        try {
+          const verified = await verifyFirebaseIdToken(fbToken, { projectId })
+          callerUid = String(verified.uid || "").trim()
+        } catch {
+          callerUid = ""
+        }
+      }
+    }
+    if (authzMode !== "off" && !isServiceCaller) {
+      if (!callerUid) {
+        console.warn(`web-push-send authz ${authzMode === "on" ? "DENY" : "WOULD-DENY"} (unauthenticated) shell=${body.shell || ""} endpoint=${body.endpoint || ""}`)
+        if (authzMode === "on") return json({ ok: false, error: "Unauthorized" }, 401)
+      } else {
+        if (body.userId && body.userId !== callerUid) {
+          console.warn(`web-push-send authz ${authzMode === "on" ? "DENY" : "WOULD-DENY"} (cross-user) caller=${callerUid} target=${body.userId}`)
+          if (authzMode === "on") return json({ ok: false, error: "Forbidden" }, 403)
+        }
+        // When enforcing, confine a browser caller strictly to its own subscriptions.
+        if (authzMode === "on") {
+          body.userId = callerUid
+          body.endpoint = undefined
+        }
+      }
+    }
 
     const limit = Number.isFinite(body.limit) ? Math.max(1, Math.min(500, body.limit!)) : 200
     const privateJWK = parsePrivateJwk()

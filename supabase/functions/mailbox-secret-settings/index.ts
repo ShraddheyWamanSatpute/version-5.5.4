@@ -7,7 +7,8 @@ import {
   upsertMailboxAccount,
   type MailboxConfigType,
 } from "../_shared/mailboxAccounts.ts"
-import { SERVER_KEYS } from "../_shared/serverKeys.ts"
+import { SERVER_KEYS, getEnv } from "../_shared/serverKeys.ts"
+import { readAuthzMode, enforceCompanyAccess } from "../_shared/authz.ts"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -72,12 +73,19 @@ Deno.serve(async (req) => {
   try {
     const token = getFirebaseBearerToken(req)
     if (!token) return json({ ok: false, error: "Missing bearer token" }, 401)
-    await verifyFirebaseIdToken(token, { projectId: SERVER_KEYS.firebase.projectId })
+    const user = await verifyFirebaseIdToken(token, { projectId: SERVER_KEYS.firebase.projectId })
 
     const body = await req.json().catch(() => ({}))
     const data = (body?.data && typeof body.data === "object" ? body.data : body) as Record<string, unknown>
     const action = parseAction(data.action)
     const scope = scopeFromBody(data)
+    await enforceCompanyAccess(
+      supabaseAdmin,
+      user.uid,
+      scope.companyId,
+      readAuthzMode(getEnv),
+      `mailbox-secret-settings ${action}`,
+    )
 
     if (action === "list" || action === "getStatus") {
       const mailboxes = await listMailboxAccounts(supabaseAdmin, scope)
@@ -119,6 +127,11 @@ Deno.serve(async (req) => {
 
     return json({ ok: false, error: "Invalid action" }, 400)
   } catch (e) {
-    return json({ ok: false, error: e instanceof Error ? e.message : String(e) }, 500)
+    const status =
+      (e as { status?: number })?.status === 403 ||
+      (e instanceof Error && e.message === "Forbidden")
+        ? 403
+        : 500
+    return json({ ok: false, error: e instanceof Error ? e.message : String(e) }, status)
   }
 })

@@ -15,6 +15,7 @@ import {
   Typography,
 } from "@mui/material"
 import { supabase } from "../../../backend/services/Supabase"
+import { auth } from "../../../backend/services/Firebase"
 import { useSettings } from "../../../backend/context/SettingsContext"
 import { useCompany } from "../../../backend/context/CompanyContext"
 import ReusableModal from "../reusable/ReusableModal"
@@ -178,7 +179,14 @@ const BugReportWidget: React.FC<BugReportWidgetProps> = ({ open, onClose }) => {
       })
       if (error) throw error
 
+      let idToken: string | null = null
+      try {
+        idToken = (await auth.currentUser?.getIdToken()) || null
+      } catch {
+        idToken = null
+      }
       const { data: replyData, error: replyError } = await supabase.functions.invoke("bug-report-autoreply", {
+        headers: idToken ? { "x-firebase-authorization": `Bearer ${idToken}` } : undefined,
         body: { report: payload },
       })
       const confirmationSent = !replyError && replyData?.ok !== false && !replyData?.skipped

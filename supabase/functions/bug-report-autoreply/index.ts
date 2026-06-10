@@ -4,7 +4,9 @@ import {
   getDefaultMailboxAccount,
   getMailboxAccountWithSecret,
 } from "../_shared/mailboxAccounts.ts"
-import { SERVER_KEYS } from "../_shared/serverKeys.ts"
+import { getFirebaseBearerToken, verifyFirebaseIdToken } from "../_shared/firebaseAuth.ts"
+import { SERVER_KEYS, getEnv } from "../_shared/serverKeys.ts"
+import { readAuthzMode } from "../_shared/authz.ts"
 
 declare const Deno: {
   serve(handler: (req: Request) => Response | Promise<Response>): void
@@ -69,6 +71,25 @@ Deno.serve(async (req) => {
   if (req.method !== "POST") return json({ ok: false, error: "Method not allowed" }, 405)
 
   try {
+    // Authorization (staged via OPS_AUTHZ_ENFORCE): require a verified Firebase
+    // token. Logged-out users have no reporter email and are skipped downstream
+    // anyway, so requiring auth does not regress the legitimate widget flow.
+    const authzMode = readAuthzMode(getEnv)
+    const fbToken = getFirebaseBearerToken(req)
+    let callerUid = ""
+    if (fbToken) {
+      try {
+        const verified = await verifyFirebaseIdToken(fbToken, { projectId: SERVER_KEYS.firebase.projectId })
+        callerUid = String(verified.uid || "").trim()
+      } catch {
+        callerUid = ""
+      }
+    }
+    if (authzMode !== "off" && !callerUid) {
+      console.warn(`bug-report-autoreply authz ${authzMode === "on" ? "DENY" : "WOULD-DENY"} (unauthenticated)`)
+      if (authzMode === "on") return json({ ok: false, error: "Unauthorized" }, 401)
+    }
+
     const raw = await req.json().catch(() => ({}))
     const input = raw && typeof raw === "object" && "data" in raw ? (raw as any).data : raw
     const report = (input?.report || input || {}) as Record<string, unknown>

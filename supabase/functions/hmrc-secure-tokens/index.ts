@@ -1,7 +1,8 @@
 import { createClient } from "npm:@supabase/supabase-js@2"
 import { getFirebaseBearerToken, verifyFirebaseIdToken } from "../_shared/firebaseAuth.ts"
 import { decryptSecret, encryptSecret } from "../_shared/secretsCrypto.ts"
-import { SERVER_KEYS } from "../_shared/serverKeys.ts"
+import { SERVER_KEYS, getEnv } from "../_shared/serverKeys.ts"
+import { readAuthzMode, enforceCompanyAccess } from "../_shared/authz.ts"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -143,7 +144,7 @@ Deno.serve(async (req) => {
   try {
     const token = getFirebaseBearerToken(req)
     if (!token) return json({ ok: false, error: "Missing bearer token" }, 401)
-    await verifyFirebaseIdToken(token, { projectId: SERVER_KEYS.firebase.projectId })
+    const user = await verifyFirebaseIdToken(token, { projectId: SERVER_KEYS.firebase.projectId })
 
     const body = await req.json().catch(() => ({}))
     const data = body?.data && typeof body.data === "object" ? body.data : body
@@ -151,6 +152,7 @@ Deno.serve(async (req) => {
 
     const companyId = String((data as any)?.companyId || "").trim()
     if (!companyId) return json({ ok: false, error: "companyId is required" }, 400)
+    await enforceCompanyAccess(supabaseAdmin, user.uid, companyId, readAuthzMode(getEnv), `hmrc-secure-tokens ${action}`)
 
     const siteId = normId((data as any)?.siteId, "default")
     const subsiteId = normId((data as any)?.subsiteId, "default")
@@ -304,7 +306,12 @@ Deno.serve(async (req) => {
 
     return json({ ok: false, error: "Unknown action" }, 404)
   } catch (e) {
-    return json({ ok: false, error: e instanceof Error ? e.message : String(e) }, 500)
+    const status =
+      (e as { status?: number })?.status === 403 ||
+      (e instanceof Error && e.message === "Forbidden")
+        ? 403
+        : 500
+    return json({ ok: false, error: e instanceof Error ? e.message : String(e) }, status)
   }
 })
 
