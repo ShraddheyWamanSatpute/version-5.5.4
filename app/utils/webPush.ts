@@ -1,4 +1,5 @@
 import { supabase } from "../backend/services/Supabase"
+import { auth } from "../backend/services/Firebase"
 
 export type PushShell = "app" | "admin" | "mobile"
 export type PushSubscriptionContext = {
@@ -174,7 +175,14 @@ export async function sendTestPush(opts: {
 }): Promise<{ ok: boolean; reason?: string }> {
   const shell = opts.shell || getCurrentPushShell()
   try {
+    let idToken: string | null = null
+    try {
+      idToken = (await auth.currentUser?.getIdToken()) || null
+    } catch {
+      idToken = null
+    }
     const { data, error } = await supabase.functions.invoke("web-push-send", {
+      headers: idToken ? { "x-firebase-authorization": `Bearer ${idToken}` } : undefined,
       body: {
         shell,
         userId: opts.userId || undefined,
