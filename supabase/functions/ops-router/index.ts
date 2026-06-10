@@ -1686,6 +1686,52 @@ async function enforceCompanyScope(
   console.warn(`ops-router authz WOULD-DENY uid=${uid} companyId=${companyId} ${tag}`);
 }
 
+// Per-user tables that are PRIVATE to their owner (read + write owner-only).
+// `user_profiles` is intentionally excluded: profiles are read cross-user as a
+// directory (e.g. checklist history / notification author names), but writes to
+// them are still owner-only (see enforceDataScope below).
+const PRIVATE_USER_TABLES = new Set(["personal_settings", "preferences"]);
+
+/** Owner-only gate (staged). Used for per-user rows accessed by someone else. */
+async function enforceSelfOnly(
+  uid: string,
+  ctx: { method: string; moduleName?: string; resource?: string; tableName?: string },
+): Promise<void> {
+  if (AUTHZ_MODE === "off") return;
+  const tag = `${ctx.method} ${ctx.moduleName ?? ""}/${ctx.resource ?? ""}${ctx.tableName ? ` table=${ctx.tableName}` : ""}`;
+  if (AUTHZ_MODE === "on") {
+    console.warn(`ops-router authz DENY (cross-user) uid=${uid} ${tag}`);
+    throw new Error("Forbidden");
+  }
+  console.warn(`ops-router authz WOULD-DENY (cross-user) uid=${uid} ${tag}`);
+}
+
+/**
+ * Unified gate for the generic data paths:
+ *  - the caller's own per-user row: allowed.
+ *  - private per-user tables (personal_settings, preferences) for someone else: denied.
+ *  - user_profiles: reads are an open directory; writes are owner-only.
+ *  - everything else: company-membership gate.
+ */
+async function enforceDataScope(opts: {
+  uid: string;
+  tableName: string;
+  access: "read" | "write";
+  isSelf: boolean;
+  companyId: string | null;
+  ctx: { method: string; moduleName?: string; resource?: string; tableName?: string };
+}): Promise<void> {
+  if (AUTHZ_MODE === "off") return;
+  if (opts.isSelf) return;
+  if (USER_SCOPED_TABLES.has(opts.tableName)) {
+    if (PRIVATE_USER_TABLES.has(opts.tableName) || opts.access === "write") {
+      await enforceSelfOnly(opts.uid, opts.ctx);
+    }
+    return; // user_profiles read: open directory
+  }
+  await enforceCompanyScope(opts.uid, opts.companyId, opts.ctx);
+}
+
 // ===== Fix B: membership / join authorization =====
 // `company_user_memberships` writes are how a user gains access to a company, so
 // they can't be gated by company-membership alone (a joining user has none yet).
@@ -1953,6 +1999,7 @@ async function handleNotificationsModule(
   url: URL,
   segments: string[],
   method: string,
+  uid: string,
 ): Promise<Response | null> {
   if (segments[0] !== "notifications") return null;
 
@@ -1964,6 +2011,18 @@ async function handleNotificationsModule(
 
   const getQuery = (name: string) =>
     String(url.searchParams.get(name) || "").trim();
+
+  // Company-scope gate for every notification operation (staged via OPS_AUTHZ_ENFORCE).
+  {
+    const npRaw =
+      getQuery("basePath") || String((body as Record<string, unknown>)?.basePath || "");
+    const npCompanyId = npRaw ? parseNotificationScope(npRaw).companyId : "";
+    await enforceCompanyScope(uid, npCompanyId || null, {
+      method,
+      moduleName: "notifications",
+      resource,
+    });
+  }
 
   if (resource === "unreadCount" && method === "GET") {
     const scope = parseNotificationScope(getQuery("basePath"));
@@ -2243,6 +2302,7 @@ Deno.serve(async (req) => {
         url,
         segments,
         method,
+        verifiedUser.uid,
       );
       if (notificationsResponse) return notificationsResponse;
     }
@@ -2555,13 +2615,14 @@ Deno.serve(async (req) => {
             rowId: decodedId,
             userScopedTable: USER_SCOPED_TABLES.has(tableName),
           });
-          if (!selfRead)
-            await enforceCompanyScope(verifiedUser.uid, companyIdForRead, {
-              method,
-              moduleName,
-              resource,
-              tableName,
-            });
+          await enforceDataScope({
+            uid: verifiedUser.uid,
+            tableName,
+            access: "read",
+            isSelf: selfRead,
+            companyId: companyIdForRead,
+            ctx: { method, moduleName, resource, tableName },
+          });
         }
         let data: Record<string, unknown> | null = null;
         if (TABLES_WITH_CODE_PK.has(tableName)) {
@@ -2622,13 +2683,14 @@ Deno.serve(async (req) => {
           requestUserId: url.searchParams.get("userId"),
           userScopedTable: USER_SCOPED_TABLES.has(tableName),
         });
-        if (!selfList)
-          await enforceCompanyScope(verifiedUser.uid, companyIdForList, {
-            method,
-            moduleName,
-            resource,
-            tableName,
-          });
+        await enforceDataScope({
+          uid: verifiedUser.uid,
+          tableName,
+          access: "read",
+          isSelf: selfList,
+          companyId: companyIdForList,
+          ctx: { method, moduleName, resource, tableName },
+        });
       }
 
       // Messenger tables use company_id/site_id/subsite_id — not base_path (production schema).
@@ -2865,13 +2927,14 @@ Deno.serve(async (req) => {
             rowId: writeRowId,
             userScopedTable: USER_SCOPED_TABLES.has(tableName),
           });
-          if (!writeSelf)
-            await enforceCompanyScope(verifiedUser.uid, companyIdForWrite, {
-              method,
-              moduleName,
-              resource,
-              tableName,
-            });
+          await enforceDataScope({
+            uid: verifiedUser.uid,
+            tableName,
+            access: "write",
+            isSelf: writeSelf,
+            companyId: companyIdForWrite,
+            ctx: { method, moduleName, resource, tableName },
+          });
         }
       }
 
@@ -3210,13 +3273,14 @@ Deno.serve(async (req) => {
           rowId: delId,
           userScopedTable: USER_SCOPED_TABLES.has(tableName),
         });
-        if (!delSelf)
-          await enforceCompanyScope(verifiedUser.uid, delCompanyId, {
-            method,
-            moduleName,
-            resource,
-            tableName,
-          });
+        await enforceDataScope({
+          uid: verifiedUser.uid,
+          tableName,
+          access: "write",
+          isSelf: delSelf,
+          companyId: delCompanyId,
+          ctx: { method, moduleName, resource, tableName },
+        });
       }
       const { error } = await supabaseAdmin
         .from(tableName)
