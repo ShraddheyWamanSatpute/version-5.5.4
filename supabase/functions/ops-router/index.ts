@@ -1,16 +1,22 @@
+// @ts-ignore - Deno npm specifier, not resolvable by Node LSP
 import { createClient } from "npm:@supabase/supabase-js@2";
 import {
   getFirebaseBearerToken,
   verifyFirebaseIdToken,
 } from "../_shared/firebaseAuth.ts";
-import { SERVER_KEYS, getEnv } from "../_shared/serverKeys.ts";
 import {
-  readAuthzMode,
-  firstCompanyId,
-  isSelfUserScoped,
-  isSiteInviteUsable,
-  isEmployeeJoinCodeUsable,
-} from "../_shared/authz.ts";
+  opsAuthEmailsGetConfig,
+  opsAuthEmailsUpsertSender,
+  opsAuthEmailsUpsertSettings,
+  opsAuthEmailsUpsertTemplate,
+  sendAuthEmailInternal,
+} from "../_shared/authEmailsCore.ts";
+import {
+  buildOpsCatalog,
+  readOpsConfig,
+  writeOpsConfig,
+} from "../_shared/opsConfigCore.ts";
+import { SERVER_KEYS } from "../_shared/serverKeys.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -150,11 +156,26 @@ const TABLE_MAP: Record<string, Record<string, string | null>> = {
     paymentTypes: "pos_payment_types",
     devices: "pos_devices",
     tables: "pos_tables",
-    floorPlans: null,
-    discounts: null,
-    promotions: null,
-    tillScreens: null,
-    corrections: null,
+    tillScreens: "pos_till_screens",
+    tillscreens: "pos_till_screens",
+    floorplans: "pos_floor_plans",
+    floorPlans: "pos_floor_plans",
+    groups: "pos_groups",
+    cards: "pos_cards",
+    courses: "pos_courses",
+    tickets: "pos_tickets",
+    ticketSales: "pos_ticket_sales",
+    locations: "pos_locations",
+    bagCheckItems: "pos_bag_check_items",
+    bagCheckConfig: "pos_bag_check_config",
+    discounts: "pos_discounts",
+    promotions: "pos_promotions",
+    corrections: "pos_corrections",
+    paymentTransactions: "pos_payment_transactions",
+    paymentIntegrations: "pos_payment_integrations",
+    transactions: "pos_payment_transactions",
+    integrations: null,
+    settings: null,
   },
   notifications: {
     notifications: "notifications",
@@ -217,6 +238,9 @@ const TABLES_WITH_BASE_PATH = new Set([
   "finance_payments",
   "finance_transactions",
   "payroll_runs",
+  "bookings",
+  "booking_tables",
+  "booking_statuses",
 ]);
 
 /**
@@ -282,7 +306,35 @@ const PAYLOAD_JSON_TABLES = new Set([
   "finance_transactions",
   "conversations",
   "messages",
+  "bookings",
+  "booking_tables",
+  "booking_statuses",
 ]);
+
+/** Merge jsonb `value` into the row returned to the SPA (HR contracts, POS till screens, etc.). */
+function flattenValueRow<T = Record<string, unknown>>(row: T): T {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return row;
+  const record = row as Record<string, unknown>;
+  const value = record.value;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return row;
+  const { value: _ignored, ...rest } = record;
+  // IMPORTANT: the jsonb `value` is the source of truth for the entity payload and
+  // must WIN over colliding top-level columns. Some value-json tables (e.g.
+  // pos_till_screens) also declare dedicated columns like `name`, `layout`,
+  // `settings` that we never populate (writes only touch `value`). If `rest`
+  // spread last, those empty columns ("", {}, null) would clobber the real
+  // values from `value` — making e.g. layout.cards disappear on reload.
+  const flat: Record<string, unknown> = {
+    ...rest,
+    ...(value as Record<string, unknown>),
+  };
+  // Preserve scope/id columns that only live at the top level.
+  if (flat.id === undefined && rest.id !== undefined) flat.id = rest.id;
+  if (flat.id === undefined && (value as Record<string, unknown>).id !== undefined) {
+    flat.id = (value as Record<string, unknown>).id;
+  }
+  return flat as T;
+}
 
 /** Merge jsonb `payload` into the row returned to the SPA (finance budgets, HR, etc.). */
 function flattenPayloadRow<T = Record<string, unknown>>(row: T): T {
@@ -311,6 +363,7 @@ const VALUE_JSON_TABLES = new Set([
   "hr_service_charge_rules",
   "hr_service_charge_allocations",
   "hr_service_charge_employee_allocations",
+  "pos_till_screens",
 ]);
 
 const makeRowId = (prefix: string) => `${prefix}_${crypto.randomUUID()}`;
@@ -327,6 +380,15 @@ function errorFieldToString(value: unknown): string | null {
     }
   }
   return null;
+}
+
+function httpStatusFromError(e: unknown): number {
+  const status = Number((e as { status?: unknown })?.status);
+  if (Number.isFinite(status) && status >= 400 && status < 600) return status;
+  const msg = formatThrownError(e).toLowerCase();
+  if (msg.includes("forbidden")) return 403;
+  if (msg.includes("unauthorized") || msg.includes("not authenticated")) return 401;
+  return 500;
 }
 
 function formatThrownError(e: unknown): string {
@@ -515,6 +577,110 @@ async function assertCompanyAccess(
 async function assertPlatformAdmin(uid: string): Promise<void> {
   if (await hasPlatformAdminAccess(uid)) return;
   throw new Error("Forbidden");
+}
+
+async function canManageAuthEmails(uid: string): Promise<boolean> {
+  if (await hasPlatformAdminAccess(uid)) return true;
+  const { data, error } = await supabaseAdmin
+    .from("integration_staff_users")
+    .select("staff_payload")
+    .eq("user_uid", uid)
+    .maybeSingle();
+  if (error && !isMissingTableError(error))
+    throw new Error(formatThrownError(error));
+  const staffPayload =
+    data?.staff_payload && typeof data.staff_payload === "object"
+      ? (data.staff_payload as Record<string, unknown>)
+      : {};
+  const adminStaff =
+    staffPayload.adminStaff && typeof staffPayload.adminStaff === "object"
+      ? (staffPayload.adminStaff as Record<string, unknown>)
+      : {};
+  const permissions =
+    adminStaff.permissions && typeof adminStaff.permissions === "object"
+      ? (adminStaff.permissions as Record<string, unknown>)
+      : {};
+  const ops =
+    permissions.ops && typeof permissions.ops === "object"
+      ? (permissions.ops as Record<string, unknown>)
+      : {};
+  return Boolean(ops.manageAuthEmails);
+}
+
+async function assertCanManageAuthEmails(uid: string): Promise<void> {
+  if (await canManageAuthEmails(uid)) return;
+  throw new Error("Forbidden");
+}
+
+async function handleOpsConfigRequest(
+  req: Request,
+  p: string,
+  user: { uid: string; email?: string },
+): Promise<Response | null> {
+  if (p !== "/config" && p !== "/config/") return null;
+
+  if (req.method === "GET") {
+    const config = await readOpsConfig();
+    return json({ ok: true, config, catalog: buildOpsCatalog(config) });
+  }
+
+  if (req.method === "POST") {
+    await assertPlatformAdmin(user.uid);
+    const body = await req.json().catch(() => ({}));
+    const config = await writeOpsConfig(
+      { uid: user.uid, email: user.email },
+      body as Record<string, unknown>,
+    );
+    return json({ ok: true, config, catalog: buildOpsCatalog(config) });
+  }
+
+  return json({ ok: false, error: "Method not allowed" }, 405);
+}
+
+async function handleAuthEmailsAdminRequest(
+  req: Request,
+  p: string,
+  user: { uid: string; email?: string },
+): Promise<Response | null> {
+  if (!p.startsWith("/authEmails")) return null;
+  await assertCanManageAuthEmails(user.uid);
+
+  const body =
+    req.method === "GET" || req.method === "DELETE"
+      ? {}
+      : await req.json().catch(() => ({}));
+  const actor = { uid: user.uid, email: user.email };
+
+  if (req.method === "GET" && (p === "/authEmails/templates" || p === "/authEmails/templates/")) {
+    return json({ ok: true, ...(await opsAuthEmailsGetConfig()) });
+  }
+  if (req.method === "POST" && (p === "/authEmails/settings" || p === "/authEmails/settings/")) {
+    return json({
+      ok: true,
+      settings: await opsAuthEmailsUpsertSettings(actor, body as Record<string, unknown>),
+    });
+  }
+  if (req.method === "POST" && (p === "/authEmails/sender" || p === "/authEmails/sender/")) {
+    return json({
+      ok: true,
+      ...(await opsAuthEmailsUpsertSender(actor, body as Record<string, unknown>)),
+    });
+  }
+  if (
+    req.method === "POST" &&
+    (p === "/authEmails/templates/upsert" || p === "/authEmails/templates/upsert/")
+  ) {
+    return json({
+      ok: true,
+      ...(await opsAuthEmailsUpsertTemplate(actor, body as Record<string, unknown>)),
+    });
+  }
+  if (req.method === "POST" && (p === "/authEmails/send" || p === "/authEmails/send/")) {
+    const r = await sendAuthEmailInternal(actor, body as Record<string, unknown>);
+    return json({ ok: true, ...r });
+  }
+
+  return json({ ok: false, error: "Not found" }, 404);
 }
 
 function toCompanyRow(
@@ -1598,244 +1764,6 @@ const isMissingTableError = (error: any): boolean => {
   );
 };
 
-// ===== Fix A: company-scope authorization (staged rollout) =====
-// Authentication proves identity (uid); it does NOT prove the caller may act
-// within a company. These routes use the service-role client (RLS bypassed), so
-// company-scope must be enforced here. Rollout is staged via OPS_AUTHZ_ENFORCE
-// (default "log": compute + log would-be denials but ALLOW — zero behavior change).
-const AUTHZ_MODE = readAuthzMode(getEnv);
-
-/** Tables whose rows are per-user (keyed by the user's uid), not per-company. */
-const USER_SCOPED_TABLES = new Set([
-  "user_profiles",
-  "personal_settings",
-  "preferences",
-]);
-
-/** Best-effort resolution of the company a request targets, from the usual sources. */
-function resolveScopeCompanyId(args: {
-  url: URL;
-  basePath?: string | null;
-  scope?: Record<string, unknown> | null;
-  body?: Record<string, unknown> | null;
-  id?: string | null;
-  moduleName?: string;
-  resource?: string;
-}): string | null {
-  // company/companies/:id — the id IS the companyId.
-  if (args.moduleName === "company" && args.resource === "companies" && args.id) {
-    try {
-      return decodeURIComponent(args.id);
-    } catch {
-      return args.id;
-    }
-  }
-  const scopeCid =
-    args.scope && typeof args.scope === "object"
-      ? (args.scope as Record<string, unknown>).company_id
-      : undefined;
-  const bodyObj =
-    args.body && typeof args.body === "object"
-      ? (args.body as Record<string, unknown>)
-      : {};
-  const bodyCid = bodyObj.companyId ?? bodyObj.companyID ?? bodyObj.company_id;
-  const basePathCid = args.basePath
-    ? parseLegacyPath(args.basePath).companyId
-    : undefined;
-  return firstCompanyId(
-    args.url.searchParams.get("companyId"),
-    scopeCid,
-    basePathCid,
-    bodyCid,
-  );
-}
-
-/**
- * Company-scope gate. Honors AUTHZ_MODE:
- *  - "off": no-op.
- *  - "log": compute; on would-be denial console.warn but ALLOW (no behavior change).
- *  - "on" : throw "Forbidden" on denial.
- * Self-scoped per-user reads must be exempted by the caller (see isSelfUserScoped).
- */
-async function enforceCompanyScope(
-  uid: string,
-  companyId: string | null,
-  ctx: { method: string; moduleName?: string; resource?: string; tableName?: string },
-): Promise<void> {
-  if (AUTHZ_MODE === "off") return;
-  const tag = `${ctx.method} ${ctx.moduleName ?? ""}/${ctx.resource ?? ""}${ctx.tableName ? ` table=${ctx.tableName}` : ""}`;
-  if (!companyId) {
-    console.warn(`ops-router authz: unscoped request (no companyId) uid=${uid} ${tag}`);
-    return;
-  }
-  let allowed = false;
-  try {
-    allowed = await hasCompanyAccess(uid, companyId);
-  } catch (e) {
-    if (AUTHZ_MODE === "on") throw e;
-    console.warn(
-      `ops-router authz: check error (allowing in log mode) uid=${uid} companyId=${companyId} ${tag}: ${formatThrownError(e)}`,
-    );
-    return;
-  }
-  if (allowed) return;
-  if (AUTHZ_MODE === "on") {
-    console.warn(`ops-router authz DENY uid=${uid} companyId=${companyId} ${tag}`);
-    throw new Error("Forbidden");
-  }
-  console.warn(`ops-router authz WOULD-DENY uid=${uid} companyId=${companyId} ${tag}`);
-}
-
-// Per-user tables that are PRIVATE to their owner (read + write owner-only).
-// `user_profiles` is intentionally excluded: profiles are read cross-user as a
-// directory (e.g. checklist history / notification author names), but writes to
-// them are still owner-only (see enforceDataScope below).
-const PRIVATE_USER_TABLES = new Set(["personal_settings", "preferences"]);
-
-/** Owner-only gate (staged). Used for per-user rows accessed by someone else. */
-async function enforceSelfOnly(
-  uid: string,
-  ctx: { method: string; moduleName?: string; resource?: string; tableName?: string },
-): Promise<void> {
-  if (AUTHZ_MODE === "off") return;
-  const tag = `${ctx.method} ${ctx.moduleName ?? ""}/${ctx.resource ?? ""}${ctx.tableName ? ` table=${ctx.tableName}` : ""}`;
-  if (AUTHZ_MODE === "on") {
-    console.warn(`ops-router authz DENY (cross-user) uid=${uid} ${tag}`);
-    throw new Error("Forbidden");
-  }
-  console.warn(`ops-router authz WOULD-DENY (cross-user) uid=${uid} ${tag}`);
-}
-
-/**
- * Unified gate for the generic data paths:
- *  - the caller's own per-user row: allowed.
- *  - private per-user tables (personal_settings, preferences) for someone else: denied.
- *  - user_profiles: reads are an open directory; writes are owner-only.
- *  - everything else: company-membership gate.
- */
-async function enforceDataScope(opts: {
-  uid: string;
-  tableName: string;
-  access: "read" | "write";
-  isSelf: boolean;
-  companyId: string | null;
-  ctx: { method: string; moduleName?: string; resource?: string; tableName?: string };
-}): Promise<void> {
-  if (AUTHZ_MODE === "off") return;
-  if (opts.isSelf) return;
-  if (USER_SCOPED_TABLES.has(opts.tableName)) {
-    if (PRIVATE_USER_TABLES.has(opts.tableName) || opts.access === "write") {
-      await enforceSelfOnly(opts.uid, opts.ctx);
-    }
-    return; // user_profiles read: open directory
-  }
-  await enforceCompanyScope(opts.uid, opts.companyId, opts.ctx);
-}
-
-// ===== Fix B: membership / join authorization =====
-// `company_user_memberships` writes are how a user gains access to a company, so
-// they can't be gated by company-membership alone (a joining user has none yet).
-// Instead: existing members / the company creator / platform staff may manage
-// memberships, and a user may add THEIR OWN membership only by presenting a valid
-// server-verified invite/join code. Staged by the same OPS_AUTHZ_ENFORCE flag.
-
-/**
- * True when `code` is a currently-valid site invite or employee join code for
- * `companyId` (matching company, unexpired, not consumed/revoked).
- */
-async function validateJoinCode(companyId: string, code: string): Promise<boolean> {
-  if (!companyId || !code) return false;
-  const now = Date.now();
-
-  const site = await supabaseAdmin
-    .from("site_invites")
-    .select("company_id,expires_at,status")
-    .eq("code", code)
-    .maybeSingle();
-  if (site.error && !isMissingTableError(site.error))
-    throw new Error(formatThrownError(site.error));
-  if (isSiteInviteUsable(site.data as Record<string, unknown> | null, companyId, now))
-    return true;
-
-  const emp = await supabaseAdmin
-    .from("employee_join_codes")
-    .select("company_id,expires_at,revoked")
-    .eq("code", code)
-    .maybeSingle();
-  if (emp.error && !isMissingTableError(emp.error))
-    throw new Error(formatThrownError(emp.error));
-  if (isEmployeeJoinCodeUsable(emp.data as Record<string, unknown> | null, companyId, now))
-    return true;
-
-  return false;
-}
-
-/** Authorize a write to `company_user_memberships`. Honors AUTHZ_MODE. */
-async function enforceMembershipWrite(args: {
-  uid: string;
-  payload: unknown;
-  scope: Record<string, unknown>;
-  body: Record<string, unknown>;
-  method: string;
-  moduleName?: string;
-  resource?: string;
-}): Promise<void> {
-  if (AUTHZ_MODE === "off") return;
-  const p =
-    args.payload && typeof args.payload === "object"
-      ? (args.payload as Record<string, unknown>)
-      : {};
-  const companyId = firstCompanyId(
-    p.company_id,
-    p.companyId,
-    p.companyID,
-    (args.scope as Record<string, unknown>)?.company_id,
-  );
-  const targetUserId = String(
-    p.user_id ?? p.userId ?? args.body?.userId ?? "",
-  ).trim();
-  const joinCode = String(args.body?.joinCode ?? args.body?.code ?? "").trim();
-
-  // Existing members / company creator / platform staff may manage memberships
-  // (company creation by the creator, admins adding teammates or changing roles).
-  let manage = false;
-  if (companyId) {
-    try {
-      manage = await hasCompanyAccess(args.uid, companyId);
-    } catch (e) {
-      if (AUTHZ_MODE === "on") throw e;
-      console.warn(
-        `ops-router authz: membership access-check error (allowing in log mode): ${formatThrownError(e)}`,
-      );
-      return;
-    }
-  }
-  if (manage) return;
-
-  // Otherwise the only allowed write is a user adding THEIR OWN membership while
-  // presenting a valid invite/join code for that company (onboarding).
-  let joinOk = false;
-  if (companyId && joinCode && (!targetUserId || targetUserId === args.uid)) {
-    try {
-      joinOk = await validateJoinCode(companyId, joinCode);
-    } catch (e) {
-      if (AUTHZ_MODE === "on") throw e;
-      console.warn(
-        `ops-router authz: join-code validation error (allowing in log mode): ${formatThrownError(e)}`,
-      );
-      return;
-    }
-  }
-  if (joinOk) return;
-
-  const detail = `uid=${args.uid} companyId=${companyId ?? ""} targetUser=${targetUserId} hasCode=${Boolean(joinCode)} ${args.method} ${args.moduleName ?? ""}/${args.resource ?? ""}`;
-  if (AUTHZ_MODE === "on") {
-    console.warn(`ops-router authz DENY membership write ${detail}`);
-    throw new Error("Forbidden");
-  }
-  console.warn(`ops-router authz WOULD-DENY membership write ${detail}`);
-}
-
 type NotificationScope = {
   companyId: string;
   siteId: string | null;
@@ -1999,7 +1927,6 @@ async function handleNotificationsModule(
   url: URL,
   segments: string[],
   method: string,
-  uid: string,
 ): Promise<Response | null> {
   if (segments[0] !== "notifications") return null;
 
@@ -2011,18 +1938,6 @@ async function handleNotificationsModule(
 
   const getQuery = (name: string) =>
     String(url.searchParams.get(name) || "").trim();
-
-  // Company-scope gate for every notification operation (staged via OPS_AUTHZ_ENFORCE).
-  {
-    const npRaw =
-      getQuery("basePath") || String((body as Record<string, unknown>)?.basePath || "");
-    const npCompanyId = npRaw ? parseNotificationScope(npRaw).companyId : "";
-    await enforceCompanyScope(uid, npCompanyId || null, {
-      method,
-      moduleName: "notifications",
-      resource,
-    });
-  }
 
   if (resource === "unreadCount" && method === "GET") {
     const scope = parseNotificationScope(getQuery("basePath"));
@@ -2055,7 +1970,7 @@ async function handleNotificationsModule(
           readAtByUser: readBy?.[userId]?.readAt ?? null,
         };
       })
-      .filter((notification) => {
+      .filter((notification: any) => {
         if (
           filter.read !== undefined &&
           notification.isReadByUser !== filter.read
@@ -2277,7 +2192,269 @@ async function handleNotificationsModule(
   return null;
 }
 
-Deno.serve(async (req) => {
+// ---------------------------------------------------------------------------
+// Admin console data (the admin/ shell).
+//
+// These tables are OWNER/ADMIN-scoped (owner_uid + admin_id, no base_path /
+// company scope) and use NESTED resource paths (e.g. /content/posts,
+// /qr/personal, /marketing/events) that the generic [module, resource, id]
+// router cannot express. So the admin namespace gets its own handler instead
+// of TABLE_MAP entries. Every admin_* row shares one shape:
+//   id text, owner_uid, admin_id, name, path_key, table_prefix,
+//   payload jsonb, created_at/updated_at (bigint epoch-ms).
+//
+// The admin client (admin/backend/providers/supabase/*) always derives
+// adminId from the Firebase uid, so owner_uid === admin_id === uid for rows it
+// creates; list reads filter by admin_id. The whole surface is gated to
+// platform admins / active admin staff (assertPlatformAdmin).
+// ---------------------------------------------------------------------------
+const ADMIN_TABLE_MAP: Record<string, string> = {
+  profile: "admin_profiles",
+  profiles: "admin_profiles",
+  settings: "admin_settings",
+  notes: "admin_notes",
+  "marketing/events": "admin_marketing_events",
+  "content/posts": "admin_content_posts",
+  "content/platforms": "admin_content_platforms",
+  "qr/personal": "admin_qr_personal",
+  "qr/generic": "admin_qr_generic",
+  "qr/leads": "admin_qr_leads",
+};
+
+/** Resolve an admin sub-path (segments after "admin") into { table, id }. Supports 1- and 2-segment resources. */
+function resolveAdminResource(
+  rest: string[],
+): { table: string; id?: string } | null {
+  const twoKey = rest.length >= 2 ? `${rest[0]}/${rest[1]}` : "";
+  if (twoKey && ADMIN_TABLE_MAP[twoKey])
+    return { table: ADMIN_TABLE_MAP[twoKey], id: rest[2] };
+  const oneKey = rest[0] || "";
+  if (ADMIN_TABLE_MAP[oneKey])
+    return { table: ADMIN_TABLE_MAP[oneKey], id: rest[1] };
+  return null;
+}
+
+/** First non-empty stringifiable candidate, used to satisfy the NOT NULL `name` column. */
+function pickAdminName(entity: Record<string, unknown>): string {
+  for (const key of ["name", "title", "qrId", "platform", "qrUrl", "content"]) {
+    const v = entity[key];
+    if (typeof v === "string" && v.trim()) return v.trim().slice(0, 200);
+  }
+  return "Untitled";
+}
+
+async function handleAdminModule(
+  req: Request,
+  url: URL,
+  segments: string[],
+  method: string,
+  uid: string,
+): Promise<Response | null> {
+  if (segments[0] !== "admin") return null;
+
+  // Internal admin-console surface: platform admins / active admin staff only.
+  await assertPlatformAdmin(uid);
+
+  const rest = segments.slice(1);
+  const getQuery = (name: string) =>
+    String(url.searchParams.get(name) || "").trim();
+
+  // Analytics is a computed aggregation, not a backing table — return an empty
+  // payload here (real aggregation lives in analytics-usage / future work).
+  if (rest[0] === "analytics") return json({ ok: true, row: null });
+
+  const resolved = resolveAdminResource(rest);
+  if (!resolved) {
+    // Unknown admin resource: stay non-breaking, like the generic stub path.
+    if (method === "GET")
+      return json({ ok: true, ...(rest.length > 1 ? { row: null } : { rows: [] }) });
+    return json({ ok: true, success: true });
+  }
+
+  const { table, id } = resolved;
+  const body =
+    method === "GET" || method === "DELETE"
+      ? {}
+      : ((await req.json().catch(() => ({}))) as Record<string, unknown>);
+
+  // ---- admin_profiles: keyed by uid (row id === uid) ----
+  if (table === "admin_profiles") {
+    const profileId = id || getQuery("uid") || uid;
+
+    if (method === "GET") {
+      const { data, error } = await supabaseAdmin
+        .from(table)
+        .select("*")
+        .eq("id", profileId)
+        .maybeSingle();
+      if (error && !isMissingTableError(error))
+        throw new Error(formatThrownError(error));
+      return json({ ok: true, row: data ? flattenPayloadRow(data) : null });
+    }
+
+    if (method === "PUT" || method === "POST" || method === "PATCH") {
+      const incoming = ((body.profile ||
+        body.data ||
+        body.updates ||
+        {}) as Record<string, unknown>);
+      let prevPayload: Record<string, unknown> = {};
+      if (method === "PATCH") {
+        const { data: existing } = await supabaseAdmin
+          .from(table)
+          .select("payload")
+          .eq("id", profileId)
+          .maybeSingle();
+        if (
+          existing?.payload &&
+          typeof existing.payload === "object" &&
+          !Array.isArray(existing.payload)
+        )
+          prevPayload = existing.payload as Record<string, unknown>;
+      }
+      const mergedPayload = { ...prevPayload, ...incoming, uid: profileId };
+      const now = Date.now();
+      const row = {
+        id: profileId,
+        owner_uid: uid,
+        admin_id: profileId,
+        name: pickAdminName(mergedPayload),
+        payload: (sanitizeForJsonb(mergedPayload) as Record<string, unknown>) || {},
+        created_at: now,
+        updated_at: now,
+      };
+      const { error } = await supabaseAdmin
+        .from(table)
+        .upsert(row, { onConflict: "id" });
+      if (error && !isMissingTableError(error))
+        throw new Error(formatThrownError(error));
+      return json({ ok: true, success: true, id: profileId });
+    }
+
+    if (method === "DELETE") {
+      const { error } = await supabaseAdmin
+        .from(table)
+        .delete()
+        .eq("id", profileId);
+      if (error && !isMissingTableError(error))
+        throw new Error(formatThrownError(error));
+      return json({ ok: true, success: true });
+    }
+
+    return json({ ok: false, error: "Method not allowed" }, 405);
+  }
+
+  // ---- admin_settings: singleton; GET returns the most recent row ----
+  if (table === "admin_settings" && method === "GET" && !id) {
+    const { data, error } = await supabaseAdmin
+      .from(table)
+      .select("*")
+      .order("updated_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (error && !isMissingTableError(error))
+      throw new Error(formatThrownError(error));
+    return json({ ok: true, row: data ? flattenPayloadRow(data) : null });
+  }
+
+  // ---- generic admin CRUD (notes, marketing events, content, qr) ----
+
+  // GET single (by id) -> { row }
+  if (method === "GET" && id) {
+    const { data, error } = await supabaseAdmin
+      .from(table)
+      .select("*")
+      .eq("id", id)
+      .maybeSingle();
+    if (error && !isMissingTableError(error))
+      throw new Error(formatThrownError(error));
+    return json({ ok: true, row: data ? flattenPayloadRow(data) : null });
+  }
+
+  // GET list -> { rows }, optionally filtered by adminId (defaults to the caller).
+  if (method === "GET") {
+    const adminId = getQuery("adminId") || getQuery("uid");
+    let q = supabaseAdmin.from(table).select("*");
+    if (adminId) q = q.eq("admin_id", adminId);
+    const { data, error } = await q.order("updated_at", { ascending: false });
+    if (error && !isMissingTableError(error))
+      throw new Error(formatThrownError(error));
+    const rows = (data || []).map((r) =>
+      flattenPayloadRow(r as Record<string, unknown>),
+    );
+    return json({ ok: true, rows });
+  }
+
+  // POST -> insert a new row
+  if (method === "POST") {
+    const incoming = (body.data || {}) as Record<string, unknown>;
+    const now = Date.now();
+    const rowId = String(incoming.id || makeRowId("admin"));
+    const adminId = String(incoming.adminId ?? incoming.admin_id ?? uid);
+    const payload = { ...incoming, id: rowId };
+    const row = {
+      id: rowId,
+      owner_uid: uid,
+      admin_id: adminId,
+      name: pickAdminName(incoming),
+      payload: (sanitizeForJsonb(payload) as Record<string, unknown>) || {},
+      created_at: now,
+      updated_at: now,
+    };
+    const { error } = await supabaseAdmin.from(table).insert(row);
+    if (error && !isMissingTableError(error))
+      throw new Error(formatThrownError(error));
+    return json({ ok: true, id: rowId });
+  }
+
+  // PATCH -> merge updates into the existing payload (id required)
+  if (method === "PATCH") {
+    if (!id) return json({ ok: false, error: "Missing record id" }, 400);
+    const updates = (body.updates || body.data || {}) as Record<string, unknown>;
+    const { data: existing, error: loadErr } = await supabaseAdmin
+      .from(table)
+      .select("payload,admin_id,owner_uid")
+      .eq("id", id)
+      .maybeSingle();
+    if (loadErr && !isMissingTableError(loadErr))
+      throw new Error(formatThrownError(loadErr));
+    const prev =
+      existing?.payload &&
+      typeof existing.payload === "object" &&
+      !Array.isArray(existing.payload)
+        ? (existing.payload as Record<string, unknown>)
+        : {};
+    const mergedPayload = { ...prev, ...updates, id };
+    const now = Date.now();
+    const row = {
+      owner_uid: (existing?.owner_uid as string) || uid,
+      admin_id: String(
+        updates.adminId ?? updates.admin_id ?? existing?.admin_id ?? uid,
+      ),
+      name: pickAdminName(mergedPayload),
+      payload: (sanitizeForJsonb(mergedPayload) as Record<string, unknown>) || {},
+      updated_at: now,
+    };
+    const { error } = await supabaseAdmin.from(table).update(row).eq("id", id);
+    if (error && !isMissingTableError(error))
+      throw new Error(formatThrownError(error));
+    return json({ ok: true, success: true });
+  }
+
+  // DELETE -> by id
+  if (method === "DELETE") {
+    if (id) {
+      const { error } = await supabaseAdmin.from(table).delete().eq("id", id);
+      if (error && !isMissingTableError(error))
+        throw new Error(formatThrownError(error));
+    }
+    return json({ ok: true, success: true });
+  }
+
+  return json({ ok: false, error: "Method not allowed" }, 405);
+}
+
+// @ts-ignore - Deno global, not known to Node LSP
+Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS")
     return new Response("ok", { headers: corsHeaders });
 
@@ -2291,6 +2468,18 @@ Deno.serve(async (req) => {
     const p = normalizePathname(req);
     const url = new URL(req.url);
 
+    const authEmailsResponse = await handleAuthEmailsAdminRequest(req, p, {
+      uid: verifiedUser.uid,
+      email: verifiedUser.email,
+    });
+    if (authEmailsResponse) return authEmailsResponse;
+
+    const opsConfigResponse = await handleOpsConfigRequest(req, p, {
+      uid: verifiedUser.uid,
+      email: verifiedUser.email,
+    });
+    if (opsConfigResponse) return opsConfigResponse;
+
     const segments = p.split("/").filter(Boolean);
     if (segments[0] === "data") segments.shift();
 
@@ -2302,9 +2491,19 @@ Deno.serve(async (req) => {
         url,
         segments,
         method,
-        verifiedUser.uid,
       );
       if (notificationsResponse) return notificationsResponse;
+    }
+
+    if (segments[0] === "admin") {
+      const adminResponse = await handleAdminModule(
+        req,
+        url,
+        segments,
+        method,
+        verifiedUser.uid,
+      );
+      if (adminResponse) return adminResponse;
     }
 
     if (segments[0] === "rota" && segments[1] === "settings") {
@@ -2321,12 +2520,6 @@ Deno.serve(async (req) => {
       const parsed = parseLegacyPath(basePath);
       if (!parsed.companyId)
         return json({ ok: false, error: "Missing company scope" }, 400);
-      await enforceCompanyScope(verifiedUser.uid, parsed.companyId || null, {
-        method,
-        moduleName: "rota",
-        resource: "settings",
-        tableName: "rota_solver_settings",
-      });
       const rowId = `${basePath}::rota`;
 
       if (method === "GET") {
@@ -2418,6 +2611,28 @@ Deno.serve(async (req) => {
           .select();
         if (error && !isMissingTableError(error))
           throw new Error(formatThrownError(error));
+        const membershipNow = Date.now();
+        const { error: membershipError } = await supabaseAdmin
+          .from("company_user_memberships")
+          .upsert(
+            {
+              company_id: companyId,
+              user_id: verifiedUser.uid,
+              role: "owner",
+              access_level: "owner",
+              joined_at: membershipNow,
+              is_default: false,
+              data: {
+                accountRole: "owner",
+                source: "admin_company_create",
+              },
+              created_at: membershipNow,
+              updated_at: membershipNow,
+            },
+            { onConflict: "company_id,user_id" },
+          );
+        if (membershipError && !isMissingTableError(membershipError))
+          throw new Error(formatThrownError(membershipError));
         return json({ ok: true, id: companyId, row: data?.[0] || row });
       }
 
@@ -2519,8 +2734,13 @@ Deno.serve(async (req) => {
       if (method === "GET" && !id) {
         const companyId = url.searchParams.get("companyId") || "";
         const code = url.searchParams.get("code") || "";
+        // A code-scoped lookup is how an invitee (who is NOT yet a company member
+        // or platform admin) resolves their invite on the JoinCompany screen. The
+        // secret code itself is the authorization, so we only require the row to be
+        // filtered by that exact code. Listing invites for a company still needs
+        // company access, and an unscoped "list all" still needs platform admin.
         if (companyId) await assertCompanyAccess(verifiedUser.uid, companyId);
-        else await assertPlatformAdmin(verifiedUser.uid);
+        else if (!code) await assertPlatformAdmin(verifiedUser.uid);
         let q = supabaseAdmin
           .from("site_invites")
           .select("*")
@@ -2579,11 +2799,6 @@ Deno.serve(async (req) => {
         const rawPath = url.searchParams.get("path");
         const kvId = rawPath ? decodeURIComponent(rawPath) : null;
         if (kvId) {
-          await enforceCompanyScope(
-            verifiedUser.uid,
-            parseLegacyPath(kvId).companyId || null,
-            { method, moduleName, resource, tableName },
-          );
           const { data, error } = await supabaseAdmin
             .from(tableName)
             .select("*")
@@ -2597,33 +2812,6 @@ Deno.serve(async (req) => {
 
       if (id) {
         const decodedId = decodeURIComponent(id);
-        {
-          const companyIdForRead =
-            tableName === "settings_kv"
-              ? parseLegacyPath(decodedId).companyId || null
-              : resolveScopeCompanyId({
-                  url,
-                  basePath: basePathDecoded,
-                  id,
-                  moduleName,
-                  resource,
-                });
-          const selfRead = isSelfUserScoped({
-            uid: verifiedUser.uid,
-            companyId: companyIdForRead,
-            requestUserId: url.searchParams.get("userId"),
-            rowId: decodedId,
-            userScopedTable: USER_SCOPED_TABLES.has(tableName),
-          });
-          await enforceDataScope({
-            uid: verifiedUser.uid,
-            tableName,
-            access: "read",
-            isSelf: selfRead,
-            companyId: companyIdForRead,
-            ctx: { method, moduleName, resource, tableName },
-          });
-        }
         let data: Record<string, unknown> | null = null;
         if (TABLES_WITH_CODE_PK.has(tableName)) {
           const res = await supabaseAdmin
@@ -2664,34 +2852,14 @@ Deno.serve(async (req) => {
         );
         const rowOut = PAYLOAD_JSON_TABLES.has(tableName)
           ? flattenPayloadRow(mergedRow)
+          : VALUE_JSON_TABLES.has(tableName)
+          ? flattenValueRow(mergedRow)
           : mergedRow;
         return json({ ok: true, row: rowOut });
       }
 
       let q = supabaseAdmin.from(tableName).select("*");
       const basePath = basePathDecoded;
-      {
-        const companyIdForList = resolveScopeCompanyId({
-          url,
-          basePath: basePathDecoded,
-          moduleName,
-          resource,
-        });
-        const selfList = isSelfUserScoped({
-          uid: verifiedUser.uid,
-          companyId: companyIdForList,
-          requestUserId: url.searchParams.get("userId"),
-          userScopedTable: USER_SCOPED_TABLES.has(tableName),
-        });
-        await enforceDataScope({
-          uid: verifiedUser.uid,
-          tableName,
-          access: "read",
-          isSelf: selfList,
-          companyId: companyIdForList,
-          ctx: { method, moduleName, resource, tableName },
-        });
-      }
 
       // Messenger tables use company_id/site_id/subsite_id — not base_path (production schema).
       if (basePath && MESSENGER_PAYLOAD_TABLES.has(tableName)) {
@@ -2813,6 +2981,32 @@ Deno.serve(async (req) => {
         data = result.data as Record<string, unknown>[] | null;
         error = result.error;
       }
+
+      // Fallback: for tables that filter by base_path or supply_path, if no results returned,
+      // try filtering by company_id/site_id/subsite_id parsed from the basePath.
+      // This handles migrated data where base_path/supply_path may not be populated.
+      if (
+        !error &&
+        basePath &&
+        (PAYLOAD_JSON_TABLES.has(tableName) || TABLES_WITH_BASE_PATH.has(tableName) || TABLES_WITH_SUPPLY_PATH.has(tableName)) &&
+        (!data || data.length === 0)
+      ) {
+        const parsed = parseLegacyPath(basePath);
+        if (parsed.companyId || parsed.siteId || parsed.subsiteId) {
+          let fallbackQ = supabaseAdmin.from(tableName).select("*");
+          if (parsed.companyId) fallbackQ = fallbackQ.eq("company_id", parsed.companyId);
+          if (parsed.siteId) fallbackQ = fallbackQ.eq("site_id", parsed.siteId);
+          if (parsed.subsiteId) fallbackQ = fallbackQ.eq("subsite_id", parsed.subsiteId);
+          // Re-apply other filters from query params
+          if (companyId) fallbackQ = fallbackQ.eq("company_id", companyId);
+          if (siteId) fallbackQ = fallbackQ.eq("site_id", siteId);
+          const fallbackResult = await fallbackQ;
+          if (!fallbackResult.error && fallbackResult.data && fallbackResult.data.length > 0) {
+            data = fallbackResult.data as Record<string, unknown>[];
+          }
+        }
+      }
+
       if (error && !isMissingTableError(error))
         throw new Error(formatThrownError(error));
 
@@ -2865,6 +3059,8 @@ Deno.serve(async (req) => {
       });
       const rowsOut = PAYLOAD_JSON_TABLES.has(tableName)
         ? (merged || []).map((row) => flattenPayloadRow(row))
+        : VALUE_JSON_TABLES.has(tableName)
+        ? (merged || []).map((row) => flattenValueRow(row))
         : merged;
       return json({ ok: true, rows: rowsOut });
     }
@@ -2874,69 +3070,6 @@ Deno.serve(async (req) => {
       const { scope } = pickScope(body, tableName);
       const payload =
         body.data || body.updates || body.invite || body.params || body;
-
-      // Company-scope authorization gate (staged via OPS_AUTHZ_ENFORCE).
-      // `company_user_memberships` writes go through enforceMembershipWrite (Fix B:
-      // existing member/creator/staff, or self-add with a valid invite/join code).
-      {
-        const writeRowId = id ? decodeURIComponent(id) : "";
-        const writeUserId = String(
-          (body as Record<string, unknown>)?.userId ??
-            url.searchParams.get("userId") ??
-            (scope as Record<string, unknown>)?.user_id ??
-            "",
-        ).trim();
-        let companyIdForWrite: string | null;
-        if (tableName === "settings_kv") {
-          const kvRaw =
-            (body as Record<string, unknown>)?.path ??
-            url.searchParams.get("path") ??
-            id;
-          const kvId = kvRaw ? decodeURIComponent(String(kvRaw)) : "";
-          companyIdForWrite = firstCompanyId(
-            (scope as Record<string, unknown>)?.company_id,
-            kvId ? parseLegacyPath(kvId).companyId : null,
-            (body as Record<string, unknown>)?.companyId,
-          );
-        } else {
-          companyIdForWrite = resolveScopeCompanyId({
-            url,
-            basePath: resolveBodyBasePath(body),
-            scope,
-            body,
-            id,
-            moduleName,
-            resource,
-          });
-        }
-        if (tableName === "company_user_memberships") {
-          await enforceMembershipWrite({
-            uid: verifiedUser.uid,
-            payload,
-            scope,
-            body,
-            method,
-            moduleName,
-            resource,
-          });
-        } else {
-          const writeSelf = isSelfUserScoped({
-            uid: verifiedUser.uid,
-            companyId: companyIdForWrite,
-            requestUserId: writeUserId,
-            rowId: writeRowId,
-            userScopedTable: USER_SCOPED_TABLES.has(tableName),
-          });
-          await enforceDataScope({
-            uid: verifiedUser.uid,
-            tableName,
-            access: "write",
-            isSelf: writeSelf,
-            companyId: companyIdForWrite,
-            ctx: { method, moduleName, resource, tableName },
-          });
-        }
-      }
 
       // PATCH/PUT: SPA sends basePath only in JSON body (Stock/POS PATCH omits URL query). Merge Postgres row + Lightspeed mirror + inbound patch.
       if (
@@ -3189,27 +3322,6 @@ Deno.serve(async (req) => {
         const companyId = url.searchParams.get("companyId");
         const userId = url.searchParams.get("userId");
         if (!companyId || !userId) return json({ ok: true, success: true });
-        // Fix B: a user may remove their own membership (leave); removing anyone
-        // else requires existing access (member/creator/staff) to that company.
-        if (AUTHZ_MODE !== "off") {
-          const selfRemove = userId === verifiedUser.uid;
-          let manage = false;
-          if (!selfRemove && companyId) {
-            try {
-              manage = await hasCompanyAccess(verifiedUser.uid, companyId);
-            } catch (e) {
-              if (AUTHZ_MODE === "on") throw e;
-            }
-          }
-          if (!selfRemove && !manage) {
-            const detail = `uid=${verifiedUser.uid} companyId=${companyId} targetUser=${userId}`;
-            if (AUTHZ_MODE === "on") {
-              console.warn(`ops-router authz DENY membership delete ${detail}`);
-              throw new Error("Forbidden");
-            }
-            console.warn(`ops-router authz WOULD-DENY membership delete ${detail}`);
-          }
-        }
         const { error } = await supabaseAdmin
           .from(tableName)
           .delete()
@@ -3225,12 +3337,6 @@ Deno.serve(async (req) => {
         const companyId = url.searchParams.get("companyId");
         const siteId = url.searchParams.get("siteId");
         if (!id) return json({ ok: true, success: true });
-        await enforceCompanyScope(verifiedUser.uid, firstCompanyId(companyId), {
-          method,
-          moduleName,
-          resource,
-          tableName,
-        });
         let q = supabaseAdmin
           .from(tableName)
           .delete()
@@ -3244,48 +3350,10 @@ Deno.serve(async (req) => {
       }
 
       if (!id) return json({ ok: true, success: true });
-      const delId = decodeURIComponent(id);
-      {
-        let delCompanyId: string | null = url.searchParams.get("companyId");
-        if (!delCompanyId) {
-          // Resolve the row's owning company so we never delete cross-tenant by bare id.
-          try {
-            const probe = await supabaseAdmin
-              .from(tableName)
-              .select("*")
-              .eq("id", delId)
-              .maybeSingle();
-            const prow = probe.data as Record<string, unknown> | null;
-            delCompanyId = firstCompanyId(
-              prow?.company_id,
-              prow?.base_path
-                ? parseLegacyPath(String(prow.base_path)).companyId
-                : null,
-            );
-          } catch {
-            // Column may not exist on this table; leave unscoped (logged by the gate).
-          }
-        }
-        const delSelf = isSelfUserScoped({
-          uid: verifiedUser.uid,
-          companyId: delCompanyId,
-          requestUserId: url.searchParams.get("userId"),
-          rowId: delId,
-          userScopedTable: USER_SCOPED_TABLES.has(tableName),
-        });
-        await enforceDataScope({
-          uid: verifiedUser.uid,
-          tableName,
-          access: "write",
-          isSelf: delSelf,
-          companyId: delCompanyId,
-          ctx: { method, moduleName, resource, tableName },
-        });
-      }
       const { error } = await supabaseAdmin
         .from(tableName)
         .delete()
-        .eq("id", delId);
+        .eq("id", decodeURIComponent(id));
       if (error && !isMissingTableError(error))
         throw new Error(formatThrownError(error));
       return json({ ok: true, success: true });
@@ -3294,7 +3362,6 @@ Deno.serve(async (req) => {
     return json({ ok: false, error: "Method not allowed" }, 405);
   } catch (e) {
     const msg = formatThrownError(e);
-    const status = msg.toLowerCase().includes("forbidden") ? 403 : 500;
-    return json({ ok: false, error: msg }, status);
+    return json({ ok: false, error: msg }, httpStatusFromError(e));
   }
 });

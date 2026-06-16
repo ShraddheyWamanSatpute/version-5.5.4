@@ -1,3 +1,5 @@
+import { parseJsonSecret } from "./jsonSecret.ts"
+
 export type EdgeServerKeys = {
   supabase: {
     url: string
@@ -17,11 +19,6 @@ export type EdgeServerKeys = {
     vapidPrivateJwk?: string
     adminContact?: string
   }
-  lightspeed: {
-    clientId?: string
-    clientSecret?: string
-    redirectUri?: string
-  }
   firebaseRtdb: {
     databaseUrl?: string
     /** JSON key for service account (RTDB + optional user profile reads). */
@@ -32,13 +29,15 @@ export type EdgeServerKeys = {
     tickSecret?: string
   }
   square: {
-    clientId?: string
-    clientSecret?: string
-    redirectUri?: string
     webhookSignatureKey?: string
+    webhookNotificationUrl?: string
   }
   squareSchedule: {
     tickSecret?: string
+  }
+  stripeTerminal: {
+    /** Shared secret that allows trusted POS Hub instances to resolve encrypted Stripe credentials. */
+    resolveSecret?: string
   }
 }
 
@@ -71,14 +70,26 @@ function resolveServiceRoleKey(): string {
   return k
 }
 
-/** Same value as app `KEY_STRINGS.firebase.projectId` when you set FIREBASE_PROJECT_ID; otherwise parsed from the RTDB service account JSON. */
+/** Prefer base64 secret (reliable on Windows uploads); fall back to raw JSON. */
+function resolveFirebaseServiceAccountJson(): string | undefined {
+  const b64 = getEnv("FIREBASE_SERVICE_ACCOUNT_JSON_BASE64")
+  if (b64) {
+    try {
+      return atob(b64.trim())
+    } catch {
+      // fall through to raw
+    }
+  }
+  return getEnv("FIREBASE_SERVICE_ACCOUNT_JSON")
+}
+
 function resolveFirebaseProjectId(): string {
   const direct = getEnv("FIREBASE_PROJECT_ID")
   if (direct) return direct
-  const sa = getEnv("FIREBASE_SERVICE_ACCOUNT_JSON")
+  const sa = resolveFirebaseServiceAccountJson()
   if (sa) {
     try {
-      const j = JSON.parse(sa) as { project_id?: string }
+      const j = parseJsonSecret<{ project_id?: string }>(sa, "FIREBASE_SERVICE_ACCOUNT_JSON")
       const pid = String(j?.project_id || "").trim()
       if (pid) return pid
     } catch {
@@ -111,26 +122,21 @@ export const SERVER_KEYS: EdgeServerKeys = {
     vapidPrivateJwk: getEnv("WEB_PUSH_VAPID_PRIVATE_JWK"),
     adminContact: getEnv("WEB_PUSH_ADMIN_CONTACT"),
   },
-  lightspeed: {
-    clientId: getEnv("LIGHTSPEEDK_CLIENT_ID"),
-    clientSecret: getEnv("LIGHTSPEEDK_CLIENT_SECRET"),
-    redirectUri: getEnv("LIGHTSPEEDK_REDIRECT_URI"),
-  },
   firebaseRtdb: {
     databaseUrl: getEnv("FIREBASE_DATABASE_URL"),
-    serviceAccountJson: getEnv("FIREBASE_SERVICE_ACCOUNT_JSON"),
+    serviceAccountJson: resolveFirebaseServiceAccountJson(),
   },
   lightspeedSchedule: {
     tickSecret: getEnv("LIGHTSPEED_K_SCHEDULE_SECRET"),
   },
   square: {
-    clientId: getEnv("SQUAREK_APPLICATION_ID") || getEnv("SQUAREK_CLIENT_ID"),
-    clientSecret: getEnv("SQUAREK_APPLICATION_SECRET") || getEnv("SQUAREK_CLIENT_SECRET"),
-    redirectUri: getEnv("SQUAREK_REDIRECT_URI"),
     webhookSignatureKey: getEnv("SQUARE_WEBHOOK_SIGNATURE_KEY"),
+    webhookNotificationUrl: getEnv("SQUARE_WEBHOOK_NOTIFICATION_URL"),
   },
   squareSchedule: {
     tickSecret: getEnv("SQUARE_K_SCHEDULE_SECRET"),
   },
+  stripeTerminal: {
+    resolveSecret: getEnv("STRIPE_TERMINAL_RESOLVE_SECRET"),
+  },
 }
-

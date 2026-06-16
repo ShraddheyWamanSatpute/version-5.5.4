@@ -136,9 +136,7 @@ export function getFirebaseBearerToken(req: Request): string | null {
     req.headers.get("X-Firebase-Authorization") ||
     ""
   const m = String(h).match(/^Bearer\s+(.+)$/i)
-  if (m?.[1]) return String(m[1])
-  // Back-compat: allow using Authorization directly.
-  return getBearerToken(req)
+  return m?.[1] ? String(m[1]) : null
 }
 
 export async function verifyFirebaseIdToken(
